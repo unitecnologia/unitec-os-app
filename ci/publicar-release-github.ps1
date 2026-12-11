@@ -38,10 +38,9 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Tela inicial no padrao visual do App Vendas Internas
-- Cabecalho com empresa, usuario, tecnico, estoque e versao
-- Indicadores e atalhos adaptados ao App OS
-- Funcionalidades homologadas preservadas
+- Correcao UTF-8 na tela de login (Usuario, Versao e demais acentos)
+- Layout e regras de negocio preservados
+- Canal proprio deste repositorio
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 
 Write-Host "==> Publicando release $tag"

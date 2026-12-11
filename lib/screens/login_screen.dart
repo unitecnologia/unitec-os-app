@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:unitec_os_app/config/api_config.dart';
@@ -70,22 +70,22 @@ class _LoginScreenState extends State<LoginScreen> {
     try {
       final found = await _auth.discoverDevServer(preferred: _url.text);
       if (found == null) {
-        // MantÃ©m o que o usuÃ¡rio digitou (jÃ¡ normalizado/salvo se for pÃºblico).
+        // Mantém o que o usuário digitou (já normalizado/salvo se for público).
         _url.text = ApiConfig.erpBaseUrl;
         if (AppSession.isLoggedIn) {
           if (!mounted) return;
           setState(() {
             _carregando = false;
             _erro =
-                'ERP offline. VocÃª pode continuar com os dados locais '
-                '(Entrar offline abaixo) ou aguardar a conexÃ£o.';
+                'ERP offline. Você pode continuar com os dados locais '
+                '(Entrar offline abaixo) ou aguardar a conexão.';
           });
           return;
         }
         setState(() {
           _erro =
-              'ERP nÃ£o respondeu em ${ApiConfig.erpBaseUrl}.\n'
-              'Use o HTTPS do tÃºnel sem porta, ex.:\n'
+              'ERP não respondeu em ${ApiConfig.erpBaseUrl}.\n'
+              'Use o HTTPS do túnel sem porta, ex.:\n'
               'https://minimercadoayalamatriz.unierp.uk';
           _carregando = false;
         });
@@ -189,7 +189,7 @@ class _LoginScreenState extends State<LoginScreen> {
     final empresa = _empresa;
 
     if (!_aparelhoAprovado) {
-      _toast('Aguarde a autorizaÃ§Ã£o do aparelho no ERP.');
+      _toast('Aguarde a autorização do aparelho no ERP.');
       return;
     }
     if (empresa == null) {
@@ -197,7 +197,7 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
     if (usuario.isEmpty || senha.isEmpty) {
-      _toast('Informe usuÃ¡rio e senha.');
+      _toast('Informe usuário e senha.');
       return;
     }
 
@@ -220,14 +220,14 @@ class _LoginScreenState extends State<LoginScreen> {
       if (e.isOffline) {
         ApiConfig.setErpBaseUrl(anterior);
         _url.text = ApiConfig.erpBaseUrl;
-        _toast('ERP nÃ£o respondeu. A URL anterior foi mantida.');
+        _toast('ERP não respondeu. A URL anterior foi mantida.');
       } else {
         _toast(e.message);
       }
     } catch (_) {
       ApiConfig.setErpBaseUrl(anterior);
       _url.text = ApiConfig.erpBaseUrl;
-      _toast('ERP nÃ£o respondeu. A URL anterior foi mantida.');
+      _toast('ERP não respondeu. A URL anterior foi mantida.');
     } finally {
       if (mounted) setState(() => _carregando = false);
     }
@@ -255,7 +255,7 @@ class _LoginScreenState extends State<LoginScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'ConfiguraÃ§Ã£o do servidor',
+                'Configuração do servidor',
                 style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w800,
@@ -271,7 +271,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   hintText: 'https://loja.unierp.uk',
                   prefixIcon: const Icon(Icons.dns_outlined),
                   helperText:
-                      'TÃºnel Cloudflare / unierp.uk: sÃ³ HTTPS, sem :8000.\n'
+                      'Túnel Cloudflare / unierp.uk: só HTTPS, sem :8000.\n'
                       'Ex.: https://minimercadoayalamatriz.unierp.uk',
                 ),
                 keyboardType: TextInputType.url,
@@ -287,7 +287,7 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
               const SizedBox(height: 6),
               Text(
-                'VersÃ£o ${AppVersion.label}',
+                'Versão ${AppVersion.label}',
                 style: const TextStyle(fontSize: 12, color: AppTheme.muted),
               ),
               const SizedBox(height: 14),
@@ -346,7 +346,7 @@ class _LoginScreenState extends State<LoginScreen> {
                       ),
                       const SizedBox(height: 6),
                       Text(
-                        'VersÃ£o ${AppVersion.label}',
+                        'Versão ${AppVersion.label}',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
                           color: AppTheme.muted,
@@ -384,12 +384,12 @@ class _LoginScreenState extends State<LoginScreen> {
                             child: Column(
                               children: [
                                 const Text(
-                                  'Aguardando autorizaÃ§Ã£o do aparelho',
+                                  'Aguardando autorização do aparelho',
                                   style: TextStyle(fontWeight: FontWeight.w800),
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  'CÃ³digo: ${_pairingCode ?? 'â€”'}',
+                                  'Código: ${_pairingCode ?? '—'}',
                                   style: const TextStyle(
                                     fontSize: 22,
                                     fontWeight: FontWeight.w800,
@@ -412,8 +412,8 @@ class _LoginScreenState extends State<LoginScreen> {
                                 ),
                                 const SizedBox(height: 6),
                                 const Text(
-                                  'No ERP: Terminais â†’ aba Aparelhos â†’ Autorizar (F2).\n'
-                                  'Valida 1 vez. O cÃ³digo nÃ£o muda ao sair e voltar.',
+                                  'No ERP: Terminais → aba Aparelhos → Autorizar (F2).\n'
+                                  'Valida 1 vez. O código não muda ao sair e voltar.',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(fontSize: 12, color: AppTheme.muted),
                                 ),
@@ -449,7 +449,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           controller: _usuario,
                           enabled: !_carregando,
                           decoration: const InputDecoration(
-                            labelText: 'UsuÃ¡rio',
+                            labelText: 'Usuário',
                             prefixIcon: Icon(Icons.person_outline),
                           ),
                           textInputAction: TextInputAction.next,
@@ -509,7 +509,7 @@ class _LoginScreenState extends State<LoginScreen> {
               top: 4,
               right: 4,
               child: IconButton(
-                tooltip: 'ConfiguraÃ§Ã£o do servidor',
+                tooltip: 'Configuração do servidor',
                 onPressed: _carregando ? null : _abrirConfiguracao,
                 icon: const Icon(Icons.settings_outlined),
                 color: AppTheme.primaryBlue,
@@ -535,8 +535,8 @@ class _LoginScreenState extends State<LoginScreen> {
       }
       if (!mounted) return;
       final msg = resultado.falhou
-          ? 'NÃ£o foi possÃ­vel consultar a atualizaÃ§Ã£o. Verifique a internet.'
-          : 'O aplicativo jÃ¡ estÃ¡ na versÃ£o mais recente.';
+          ? 'Não foi possível consultar a atualização. Verifique a internet.'
+          : 'O aplicativo já está na versão mais recente.';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
     } catch (_) {
       if (!mounted) return;
@@ -544,7 +544,7 @@ class _LoginScreenState extends State<LoginScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'NÃ£o foi possÃ­vel consultar a atualizaÃ§Ã£o. Verifique a internet.',
+            'Não foi possível consultar a atualização. Verifique a internet.',
           ),
         ),
       );
@@ -600,4 +600,3 @@ class _LoginScreenState extends State<LoginScreen> {
     );
   }
 }
-
