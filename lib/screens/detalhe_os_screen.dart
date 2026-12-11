@@ -3,18 +3,21 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:unitec_os_app/models/ordem_servico.dart';
+import 'package:unitec_os_app/models/os_totais.dart';
 import 'package:unitec_os_app/models/peca_os.dart';
 import 'package:unitec_os_app/services/api_client.dart';
+import 'package:unitec_os_app/services/mapa_navegacao.dart';
 import 'package:unitec_os_app/services/os_service.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/services/whatsapp_contato.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
 import 'package:unitec_os_app/widgets/assinatura_pad_dialog.dart';
-import 'package:unitec_os_app/widgets/barcode_scan_page.dart';
+import 'package:unitec_os_app/widgets/historico_os_sheet.dart';
 import 'package:unitec_os_app/widgets/incluir_peca_sheet.dart';
 import 'package:unitec_os_app/widgets/peca_lancada_card.dart';
 import 'package:unitec_os_app/widgets/selecionar_produto_sheet.dart';
@@ -34,6 +37,16 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   final _osService = OsService();
   final _servicoRealizado = TextEditingController();
   final _observacoes = TextEditingController();
+  final _equipamento = TextEditingController();
+  final _modelo = TextEditingController();
+  final _ano = TextEditingController();
+  final _numeroSerie = TextEditingController();
+  final _placa = TextEditingController();
+  final _km = TextEditingController();
+  final _cor = TextEditingController();
+  final _chassi = TextEditingController();
+  final _descricao2 = TextEditingController();
+  final _problema = TextEditingController();
   Timer? _persistirServicoTimer;
   bool _gravandoServico = false;
   bool _servicoPrestadoSujo = false;
@@ -48,6 +61,8 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   final List<PecaOs> _pecas = [];
   final List<PecaOs> _servicos = [];
   final List<File> _fotos = [];
+  final List<String> _fotosRemotas = [];
+  String? _assinaturaRemotaUrl;
   final _imagePicker = ImagePicker();
   final Set<String> _fotosSincronizadas = {};
   Uint8List? _assinaturaPng;
@@ -70,6 +85,16 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     }
     _servicoRealizado.dispose();
     _observacoes.dispose();
+    _equipamento.dispose();
+    _modelo.dispose();
+    _ano.dispose();
+    _numeroSerie.dispose();
+    _placa.dispose();
+    _km.dispose();
+    _cor.dispose();
+    _chassi.dispose();
+    _descricao2.dispose();
+    _problema.dispose();
     super.dispose();
   }
 
@@ -100,6 +125,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       final assinatura = await _lerAssinaturaLocal(widget.osKey);
       final fotos = await _listarFotosLocal(widget.osKey);
       if (!mounted) return;
+      _preencherEquipamento(os);
       setState(() {
         _os = os;
         _status = os.status;
@@ -112,6 +138,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         }
         _servicoRealizado.text = os.servicoRealizado;
         _observacoes.text = os.observacao;
+        _problema.text = os.problema;
         _pecas
           ..clear()
           ..addAll(os.pecas);
@@ -126,6 +153,8 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       });
       // ignore: discarded_futures
       _sincronizarMidiasPendentes();
+      // ignore: discarded_futures
+      _carregarMidiasRemotas(os);
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -192,6 +221,8 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         return const Color(0xFF9A3412);
       case 'Finalizada':
         return const Color(0xFF15803D);
+      case 'Cancelada':
+        return const Color(0xFF991B1B);
       default:
         return AppTheme.muted;
     }
@@ -224,6 +255,65 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     }
   }
 
+  void _preencherEquipamento(OrdemServico os) {
+    _equipamento.text = os.equipamento;
+    _modelo.text = os.modelo;
+    _ano.text = os.ano;
+    _numeroSerie.text = os.numeroSerie;
+    _placa.text = os.placa;
+    _km.text = os.km?.toString() ?? '';
+    _cor.text = os.cor;
+    _chassi.text = os.chassi;
+    _descricao2.text = os.descricao2;
+    _problema.text = os.problema;
+  }
+
+  ({String equipamento, String modelo, String ano, String numeroSerie, String placa, int? km, bool clearKm, String cor, String chassi, String descricao2, String problema})
+      _lerEquipamentoForm() {
+    final kmDigits = _km.text.replaceAll(RegExp(r'\D'), '');
+    return (
+      equipamento: _equipamento.text.trim(),
+      modelo: _modelo.text.trim(),
+      ano: _ano.text.trim(),
+      numeroSerie: _numeroSerie.text.trim(),
+      placa: _placa.text.trim().toUpperCase().replaceAll(RegExp(r'[\s\-]'), ''),
+      km: kmDigits.isEmpty ? null : int.tryParse(kmDigits),
+      clearKm: kmDigits.isEmpty,
+      cor: _cor.text.trim(),
+      chassi: _chassi.text.trim(),
+      descricao2: _descricao2.text.trim(),
+      problema: _problema.text.trim(),
+    );
+  }
+
+  Future<void> _carregarMidiasRemotas(OrdemServico os) async {
+    final id = os.id;
+    if (id == null || !SyncService.instance.podeTentarErp) return;
+    final midias = await _osService.listarMidiasRemotas(id);
+    if (!mounted) return;
+    final fotos = <String>[];
+    String? assinaturaUrl;
+    for (final m in midias) {
+      final url = '${m['url'] ?? ''}'.trim();
+      if (url.isEmpty) continue;
+      final tipo = '${m['tipo'] ?? ''}'.toLowerCase();
+      if (tipo == 'assinatura') {
+        assinaturaUrl = url;
+      } else {
+        fotos.add(url);
+      }
+    }
+    setState(() {
+      _fotosRemotas
+        ..clear()
+        ..addAll(fotos);
+      _assinaturaRemotaUrl = assinaturaUrl;
+      if (_assinaturaPng == null && assinaturaUrl != null) {
+        _assinaturaSincronizada = true;
+      }
+    });
+  }
+
   Future<void> _salvar({bool finalizar = false}) async {
     if (_os == null || _salvando) return;
     setState(() => _salvando = true);
@@ -231,11 +321,25 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       final OrdemServico updated;
       _persistirServicoTimer?.cancel();
       final relato = _servicoRealizado.text.trim();
+      final eq = _lerEquipamentoForm();
       if (finalizar) {
+        // Fotos/assinatura entram na fila antes do encaminhamento (online e offline).
+        await _enfileirarMidiasLocaisPendentes();
         updated = await _osService.atualizarAtendimento(
           os: _os!,
           observacoes: _observacoes.text.trim(),
           servicoRealizado: relato,
+          equipamento: eq.equipamento,
+          modelo: eq.modelo,
+          ano: eq.ano,
+          numeroSerie: eq.numeroSerie,
+          placa: eq.placa,
+          km: eq.km,
+          clearKm: eq.clearKm,
+          cor: eq.cor,
+          chassi: eq.chassi,
+          descricao2: eq.descricao2,
+          problema: eq.problema,
           pecas: List<PecaOs>.from(_pecas),
           servicos: List<PecaOs>.from(_servicos),
           finalizar: true,
@@ -245,11 +349,23 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
           os: _os!,
           observacoes: _observacoes.text.trim(),
           servicoRealizado: relato,
+          equipamento: eq.equipamento,
+          modelo: eq.modelo,
+          ano: eq.ano,
+          numeroSerie: eq.numeroSerie,
+          placa: eq.placa,
+          km: eq.km,
+          clearKm: eq.clearKm,
+          cor: eq.cor,
+          chassi: eq.chassi,
+          descricao2: eq.descricao2,
+          problema: eq.problema,
           servicos: List<PecaOs>.from(_servicos),
           pecas: List<PecaOs>.from(_pecas),
         );
       }
       if (!mounted) return;
+      _preencherEquipamento(updated);
       setState(() {
         _os = updated;
         _status = updated.status;
@@ -265,7 +381,9 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         _salvando = false;
       });
       if (updated.pendingSync) {
-        _toast('Salvo no aparelho — aguardando sincronização.');
+        _toast(finalizar
+            ? 'Salvo no aparelho — fotos/assinatura e faturamento sincronizam em seguida.'
+            : 'Salvo no aparelho — aguardando sincronização.');
       } else if (finalizar) {
         _toast('OS enviada para faturamento.');
       } else {
@@ -275,12 +393,46 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       if (!mounted) return;
       Navigator.of(context).pop();
     } on ApiException catch (e) {
+      if (e.isOsBloqueada) {
+        await _recarregarAposBloqueio();
+      }
       _toast(e.message);
       if (mounted) setState(() => _salvando = false);
     } catch (_) {
       _toast(finalizar ? 'Falha ao enviar a OS para faturamento.' : 'Falha ao salvar.');
       if (mounted) setState(() => _salvando = false);
     }
+  }
+
+  Future<void> _enfileirarMidiasLocaisPendentes() async {
+    for (final foto in List<File>.from(_fotos)) {
+      if (await _estaSincronizado(foto)) continue;
+      await _enfileirarArquivo(foto, 'foto');
+    }
+    final assinatura = await _arquivoAssinatura(widget.osKey);
+    if (await assinatura.exists() && !await _estaSincronizado(assinatura)) {
+      await _enfileirarArquivo(assinatura, 'assinatura');
+    }
+  }
+
+  Future<void> _recarregarAposBloqueio() async {
+    try {
+      final os = await _osService.obterPorKey(widget.osKey);
+      if (!mounted || os == null) return;
+      setState(() {
+        _os = os;
+        _status = os.status;
+        _inicioAtendimento = os.horaInicio;
+        _servicoRealizado.text = os.servicoRealizado;
+        _observacoes.text = os.observacao;
+        _pecas
+          ..clear()
+          ..addAll(os.pecas);
+        _servicos
+          ..clear()
+          ..addAll(os.servicos);
+      });
+    } catch (_) {}
   }
 
   Future<void> _finalizarOs() async {
@@ -334,9 +486,13 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   }
 
   Future<void> _confirmarInclusaoPeca(ProdutoResumo selecionado) async {
+    final qtdJa = _pecas
+        .where((p) => p.produtoId == selecionado.id)
+        .fold<double>(0, (s, p) => s + p.qtd);
     final lancamento = await IncluirPecaSheet.abrir(
       context,
       produto: selecionado,
+      qtdJaNaOs: qtdJa,
     );
     if (lancamento == null || !mounted) return;
 
@@ -368,12 +524,10 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   }
 
   Future<void> _adicionarServicoRealizado() async {
-    final selecionado = await showDialog<ProdutoResumo>(
-      context: context,
-      builder: (ctx) => const _BuscarCatalogoDialog(
-        titulo: 'Selecionar serviço',
-        tipo: 'servico',
-      ),
+    final selecionado = await SelecionarProdutoSheet.abrir(
+      context,
+      titulo: 'Selecionar serviço',
+      tipo: 'servico',
     );
     if (selecionado == null || !mounted) return;
 
@@ -394,6 +548,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
           descricao: selecionado.descricao,
           preco: lancamento.preco,
           qtd: lancamento.qtd,
+          desconto: lancamento.desconto,
         ),
       );
     });
@@ -408,6 +563,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         descricao: item.descricao,
         precoInicial: item.preco,
         qtdInicial: item.qtd,
+        descontoInicial: item.desconto,
         titulo: 'Alterar serviço',
         confirmarLabel: 'Salvar',
       ),
@@ -417,6 +573,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       _servicos[index] = item.copyWith(
         preco: lancamento.preco,
         qtd: lancamento.qtd,
+        desconto: lancamento.desconto,
       );
     });
   }
@@ -567,20 +724,14 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   }
 
   Future<void> _sincronizarMidiasPendentes() async {
-    for (final foto in List<File>.from(_fotos)) {
-      if (await _estaSincronizado(foto)) continue;
-      await _enfileirarArquivo(foto, 'foto');
-    }
-    final assinatura = await _arquivoAssinatura(widget.osKey);
-    if (await assinatura.exists() && !await _estaSincronizado(assinatura)) {
-      await _enfileirarArquivo(assinatura, 'assinatura');
-    }
+    await _enfileirarMidiasLocaisPendentes();
     await _tentarEnviarFila();
     if (!mounted) return;
     final fotosSync = <String>{};
     for (final foto in _fotos) {
       if (await _estaSincronizado(foto)) fotosSync.add(foto.path);
     }
+    final assinatura = await _arquivoAssinatura(widget.osKey);
     final assinaturaSync = await _estaSincronizado(assinatura);
     if (!mounted) return;
     setState(() {
@@ -701,6 +852,34 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     );
   }
 
+  void _verFotoRemota(String url) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        insetPadding: const EdgeInsets.all(16),
+        backgroundColor: Colors.black,
+        child: Stack(
+          children: [
+            InteractiveViewer(
+              child: AspectRatio(
+                aspectRatio: 3 / 4,
+                child: Image.network(url, fit: BoxFit.contain),
+              ),
+            ),
+            Positioned(
+              top: 4,
+              right: 4,
+              child: IconButton(
+                onPressed: () => Navigator.pop(ctx),
+                icon: const Icon(Icons.close, color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _toast(String msg) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
@@ -710,6 +889,42 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     if (!ok && mounted) {
       _toast('Não foi possível abrir o WhatsApp.');
     }
+  }
+
+  Future<void> _abrirMapa(OrdemServico os) {
+    return MapaNavegacao.abrir(context, endereco: os.endereco);
+  }
+
+  Future<void> _abrirHistoricoCliente(OrdemServico os) {
+    if ((os.clienteId == null || os.clienteId! <= 0) && os.cliente.trim().isEmpty) {
+      _toast('Cliente sem identificação para histórico.');
+      return Future.value();
+    }
+    return HistoricoOsSheet.abrir(
+      context,
+      titulo: 'Histórico do cliente',
+      clienteId: os.clienteId,
+      clienteNome: os.cliente,
+      excluirId: os.id,
+    );
+  }
+
+  Future<void> _abrirHistoricoEquipamento(OrdemServico os) {
+    final eq = _equipamento.text.trim().isNotEmpty
+        ? _equipamento.text.trim()
+        : os.equipamento;
+    final pl = _placa.text.trim().isNotEmpty ? _placa.text.trim() : os.placa;
+    if (eq.isEmpty && pl.isEmpty) {
+      _toast('Informe equipamento ou placa para o histórico.');
+      return Future.value();
+    }
+    return HistoricoOsSheet.abrir(
+      context,
+      titulo: 'Histórico do equipamento',
+      equipamento: eq,
+      placa: pl,
+      excluirId: os.id,
+    );
   }
 
   @override
@@ -745,7 +960,10 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
 
     final os = _os!;
     final corStatus = _corStatus(_status);
-    final finalizada = _status == 'Finalizada' || _status == 'Em faturamento';
+    // Faturada, aguardando faturamento, cancelada ou trava fiscal refletida no status.
+    final finalizada = _status == 'Finalizada' ||
+        _status == 'Em faturamento' ||
+        _status == 'Cancelada';
 
     return Theme(
       data: Theme.of(context).copyWith(
@@ -847,20 +1065,174 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                           valor: os.endereco.isEmpty ? '—' : os.endereco,
                           icone: Icons.map_outlined,
                           acaoLabel: 'Mapa',
-                          onPressed: () => _toast('Mapa (mock).'),
+                          onPressed: () => _abrirMapa(os),
                         ),
-                        const SizedBox(height: 4),
-                        _Campo(
-                          label: 'Equipamento',
-                          valor: os.equipamento.isEmpty ? '—' : os.equipamento,
-                        ),
-                        const SizedBox(height: 4),
-                        _Campo(
-                          label: 'Problema informado',
-                          valor: os.problema.isEmpty ? '—' : os.problema,
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () => _abrirHistoricoCliente(os),
+                                icon: const Icon(Icons.history, size: 18),
+                                label: const Text('Hist. cliente'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: () => _abrirHistoricoEquipamento(os),
+                                icon: const Icon(Icons.build_circle_outlined, size: 18),
+                                label: const Text('Hist. equip.'),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                _Bloco(
+                  titulo: 'Equipamento / Veículo',
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: _equipamento,
+                        enabled: !finalizada && !_salvando,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: const InputDecoration(
+                          labelText: 'Equipamento / Marca',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            flex: 3,
+                            child: TextField(
+                              controller: _modelo,
+                              enabled: !finalizada && !_salvando,
+                              textCapitalization: TextCapitalization.characters,
+                              decoration: const InputDecoration(
+                                labelText: 'Modelo',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: TextField(
+                              controller: _ano,
+                              enabled: !finalizada && !_salvando,
+                              decoration: const InputDecoration(
+                                labelText: 'Ano',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _placa,
+                              enabled: !finalizada && !_salvando,
+                              textCapitalization: TextCapitalization.characters,
+                              inputFormatters: [
+                                FilteringTextInputFormatter.allow(
+                                  RegExp(r'[a-zA-Z0-9]'),
+                                ),
+                                LengthLimitingTextInputFormatter(7),
+                              ],
+                              decoration: const InputDecoration(
+                                labelText: 'Placa',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: TextField(
+                              controller: _km,
+                              enabled: !finalizada && !_salvando,
+                              keyboardType: TextInputType.number,
+                              inputFormatters: [
+                                FilteringTextInputFormatter.digitsOnly,
+                                LengthLimitingTextInputFormatter(7),
+                              ],
+                              decoration: const InputDecoration(
+                                labelText: 'KM',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _numeroSerie,
+                        enabled: !finalizada && !_salvando,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: const InputDecoration(
+                          labelText: 'Nº Série / IMEI',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _cor,
+                              enabled: !finalizada && !_salvando,
+                              textCapitalization: TextCapitalization.characters,
+                              decoration: const InputDecoration(
+                                labelText: 'Cor',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            flex: 2,
+                            child: TextField(
+                              controller: _chassi,
+                              enabled: !finalizada && !_salvando,
+                              textCapitalization: TextCapitalization.characters,
+                              decoration: const InputDecoration(
+                                labelText: 'Chassi',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _descricao2,
+                        enabled: !finalizada && !_salvando,
+                        maxLines: 2,
+                        textCapitalization: TextCapitalization.characters,
+                        decoration: const InputDecoration(
+                          labelText: 'Complemento',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _problema,
+                        enabled: !finalizada && !_salvando,
+                        maxLines: 3,
+                        decoration: const InputDecoration(
+                          labelText: 'Problema informado',
+                          isDense: true,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -977,7 +1349,8 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                         ),
                         ..._servicos.asMap().entries.map((e) {
                           final item = e.value;
-                          final total = item.preco * item.qtd;
+                          final total = item.total;
+                          final temDesc = item.desconto > 0.009;
                           return Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: Row(
@@ -1004,6 +1377,15 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                                           fontSize: 13,
                                         ),
                                       ),
+                                      if (temDesc)
+                                        Text(
+                                          'Desc. ${_fmtMoney(item.desconto)}',
+                                          style: const TextStyle(
+                                            fontSize: 11,
+                                            color: Color(0xFFB45309),
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
                                     ],
                                   ),
                                 ),
@@ -1147,6 +1529,17 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                 ),
                 const SizedBox(height: 6),
                 _Bloco(
+                  titulo: 'Totais',
+                  child: _TotaisOsBox(
+                    pecas: _pecas,
+                    servicos: _servicos,
+                    vlDescPecas: os.vlDescPecas,
+                    vlDescServicos: os.vlDescServicos,
+                    fmtMoney: _fmtMoney,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                _Bloco(
                   titulo: 'Observações',
                   child: TextField(
                     controller: _observacoes,
@@ -1169,12 +1562,38 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                         icon: const Icon(Icons.add_a_photo_outlined),
                         label: const Text('+ Adicionar foto'),
                       ),
-                      if (_fotos.isNotEmpty) ...[
+                      if (_fotosRemotas.isNotEmpty || _fotos.isNotEmpty) ...[
                         const SizedBox(height: 10),
                         Wrap(
                           spacing: 8,
                           runSpacing: 8,
-                          children: _fotos.map((foto) {
+                          children: [
+                            ..._fotosRemotas.map((url) {
+                              return SizedBox(
+                                width: 88,
+                                height: 88,
+                                child: Material(
+                                  color: const Color(0xFFF8FAFC),
+                                  borderRadius: BorderRadius.circular(8),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: InkWell(
+                                    onTap: () => _verFotoRemota(url),
+                                    child: Image.network(
+                                      url,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, error, stackTrace) =>
+                                          const Center(
+                                        child: Icon(
+                                          Icons.broken_image_outlined,
+                                          color: AppTheme.muted,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }),
+                            ..._fotos.map((foto) {
                             final sync = _fotosSincronizadas.contains(foto.path);
                             return SizedBox(
                               width: 88,
@@ -1243,7 +1662,8 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                                 ],
                               ),
                             );
-                          }).toList(),
+                          }),
+                          ],
                         ),
                       ],
                     ],
@@ -1261,7 +1681,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                             : _coletarAssinatura,
                         icon: const Icon(Icons.draw_outlined),
                         label: Text(
-                          _assinaturaPng == null
+                          _assinaturaPng == null && _assinaturaRemotaUrl == null
                               ? 'Coletar assinatura'
                               : 'Refazer assinatura',
                         ),
@@ -1293,6 +1713,36 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                             color: _assinaturaSincronizada
                                 ? const Color(0xFF15803D)
                                 : const Color(0xFFB45309),
+                          ),
+                        ),
+                      ] else if (_assinaturaRemotaUrl != null) ...[
+                        const SizedBox(height: 8),
+                        Container(
+                          height: 96,
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF8FAFC),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: AppTheme.border),
+                          ),
+                          child: Image.network(
+                            _assinaturaRemotaUrl!,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, error, stackTrace) => const Center(
+                              child: Icon(
+                                Icons.broken_image_outlined,
+                                color: AppTheme.muted,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Assinatura no ERP',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF15803D),
                           ),
                         ),
                       ],
@@ -1343,336 +1793,6 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         ],
       ),
     ),
-    );
-  }
-}
-
-class _BuscarCatalogoDialog extends StatefulWidget {
-  const _BuscarCatalogoDialog({
-    required this.titulo,
-    required this.tipo,
-  });
-
-  final String titulo;
-  final String tipo;
-
-  @override
-  State<_BuscarCatalogoDialog> createState() => _BuscarCatalogoDialogState();
-}
-
-class _BuscarCatalogoDialogState extends State<_BuscarCatalogoDialog> {
-  final _osService = OsService();
-  final _busca = TextEditingController();
-  Timer? _debounce;
-  List<ProdutoResumo> _lista = [];
-  bool _buscando = false;
-  String? _erro;
-  int? _selecionadoId;
-
-  @override
-  void initState() {
-    super.initState();
-    _buscar();
-  }
-
-  @override
-  void dispose() {
-    _debounce?.cancel();
-    _busca.dispose();
-    super.dispose();
-  }
-
-  void _onChanged(String _) {
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 300), _buscar);
-  }
-
-  Future<void> _escanear() async {
-    final codigo = await BarcodeScanPage.abrir(context);
-    if (codigo == null || !mounted) return;
-    _busca.text = codigo.trim();
-    await _buscar();
-    if (!mounted || _lista.isEmpty) return;
-    final exatos = _lista.where((p) => p.correspondeCodigo(_busca.text)).toList();
-    if (exatos.length == 1) {
-      Navigator.of(context).pop(exatos.first);
-      return;
-    }
-    if (_lista.length == 1) {
-      Navigator.of(context).pop(_lista.first);
-    }
-  }
-
-  Future<void> _buscar() async {
-    setState(() {
-      _buscando = true;
-      _erro = null;
-    });
-    try {
-      final lista = await _osService.buscarProdutos(_busca.text, tipo: widget.tipo);
-      final temCatalogo = await _osService.catalogoDisponivel();
-      if (!mounted) return;
-      String? erro;
-      if (lista.isEmpty) {
-        if (!SyncService.instance.podeTentarErp && !temCatalogo) {
-          erro = 'Catálogo ainda não sincronizado. Conecte uma vez ao ERP.';
-        } else if (_busca.text.trim().isNotEmpty) {
-          erro = widget.tipo == 'servico'
-              ? 'Nenhum serviço encontrado.'
-              : 'Nenhuma peça encontrada.';
-        }
-      }
-      setState(() {
-        _lista = lista.take(100).toList();
-        _buscando = false;
-        _selecionadoId = null;
-        _erro = erro;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _lista = [];
-        _buscando = false;
-        _erro = 'Falha ao buscar.';
-      });
-    }
-  }
-
-  void _escolher(ProdutoResumo item) {
-    if (_selecionadoId == item.id) {
-      Navigator.of(context).pop(item);
-      return;
-    }
-    setState(() => _selecionadoId = item.id);
-  }
-
-  void _confirmarSelecao() {
-    final id = _selecionadoId;
-    if (id == null) return;
-    for (final item in _lista) {
-      if (item.id == id) {
-        Navigator.of(context).pop(item);
-        return;
-      }
-    }
-  }
-
-  String _moeda(double valor) {
-    return 'R\$ ${valor.toStringAsFixed(2).replaceAll('.', ',')}';
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final isServico = widget.tipo == 'servico';
-    final tela = MediaQuery.sizeOf(context);
-    final maxH = tela.height * 0.62;
-    final largura = tela.width - 16;
-    final selecionado = _selecionadoId != null;
-
-    return AlertDialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 20),
-      constraints: BoxConstraints(minWidth: largura, maxWidth: largura),
-      titlePadding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-      contentPadding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(widget.titulo),
-          const SizedBox(height: 2),
-          Text(
-            isServico
-                ? 'Pesquise por nome ou código'
-                : 'Pesquise por nome, código, EAN, IMEI ou série',
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              color: AppTheme.muted,
-            ),
-          ),
-        ],
-      ),
-      content: SizedBox(
-        width: largura,
-        height: maxH.clamp(280.0, 480.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            TextField(
-              controller: _busca,
-              autofocus: true,
-              decoration: InputDecoration(
-                hintText: isServico
-                    ? 'Digite nome ou código'
-                    : 'Digite nome, código, EAN, IMEI ou série',
-                prefixIcon: const Icon(Icons.search),
-                suffixIconConstraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-                suffixIcon: _buscando
-                    ? const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      )
-                    : (!isServico
-                        ? IconButton(
-                            tooltip: 'Escanear código de barras',
-                            onPressed: _escanear,
-                            icon: const Icon(Icons.qr_code_scanner),
-                          )
-                        : null),
-              ),
-              onChanged: _onChanged,
-            ),
-            const SizedBox(height: 10),
-            if (_erro != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Text(
-                  _erro!,
-                  style: const TextStyle(color: AppTheme.muted, fontSize: 13),
-                ),
-              ),
-            Expanded(
-              child: _lista.isEmpty && !_buscando
-                  ? Center(
-                      child: Text(
-                        _erro != null
-                            ? ''
-                            : (isServico
-                                ? 'Nenhum serviço para mostrar.'
-                                : 'Digite para pesquisar a peça.'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(color: AppTheme.muted),
-                      ),
-                    )
-                  : ListView.separated(
-                      itemCount: _lista.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 8),
-                      itemBuilder: (context, index) {
-                        final p = _lista[index];
-                        return _ItemBusca(
-                          item: p,
-                          preco: _moeda(p.preco),
-                          selecionado: p.id == _selecionadoId,
-                          onTap: () => _escolher(p),
-                        );
-                      },
-                    ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('Cancelar'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ElevatedButton(
-                    onPressed: selecionado ? _confirmarSelecao : null,
-                    child: const Text('Selecionar'),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ItemBusca extends StatelessWidget {
-  const _ItemBusca({
-    required this.item,
-    required this.preco,
-    required this.selecionado,
-    required this.onTap,
-  });
-
-  final ProdutoResumo item;
-  final String preco;
-  final bool selecionado;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final extras = <String>[
-      if (item.codigoBarras.isNotEmpty) 'EAN: ${item.codigoBarras}',
-      if (item.codigoBarrasCaixa.isNotEmpty) 'Cx: ${item.codigoBarrasCaixa}',
-      if (item.imei.isNotEmpty) 'IMEI: ${item.imei}',
-      if (item.numeroSerie.isNotEmpty) 'Série: ${item.numeroSerie}',
-    ];
-    final secundario = [
-      if (item.codigo.isNotEmpty) 'Cód. ${item.codigo}',
-      if (item.unidade.isNotEmpty) item.unidade,
-    ].join(' · ');
-
-    return Material(
-      color: selecionado ? const Color(0xFFE8F1FB) : Colors.white,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selecionado ? AppTheme.primaryBlue : AppTheme.border,
-              width: selecionado ? 1.6 : 1,
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Text(
-                      item.descricao,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: AppTheme.text,
-                        height: 1.2,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    preco,
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w800,
-                      color: AppTheme.primaryBlue,
-                    ),
-                  ),
-                ],
-              ),
-              if (secundario.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(
-                  secundario,
-                  style: const TextStyle(fontSize: 12, color: AppTheme.muted),
-                ),
-              ],
-              if (extras.isNotEmpty) ...[
-                const SizedBox(height: 2),
-                Text(
-                  extras.join(' · '),
-                  style: const TextStyle(fontSize: 12, color: AppTheme.text),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
     );
   }
 }
@@ -1787,10 +1907,15 @@ class _CampoComAcao extends StatelessWidget {
 }
 
 class _LancamentoServico {
-  const _LancamentoServico({required this.qtd, required this.preco});
+  const _LancamentoServico({
+    required this.qtd,
+    required this.preco,
+    this.desconto = 0,
+  });
 
   final double qtd;
   final double preco;
+  final double desconto;
 }
 
 class _LancamentoServicoDialog extends StatefulWidget {
@@ -1798,6 +1923,7 @@ class _LancamentoServicoDialog extends StatefulWidget {
     required this.descricao,
     required this.precoInicial,
     this.qtdInicial = 1,
+    this.descontoInicial = 0,
     this.titulo = 'Serviço',
     this.confirmarLabel = 'Adicionar',
   });
@@ -1805,6 +1931,7 @@ class _LancamentoServicoDialog extends StatefulWidget {
   final String descricao;
   final double precoInicial;
   final double qtdInicial;
+  final double descontoInicial;
   final String titulo;
   final String confirmarLabel;
 
@@ -1815,18 +1942,27 @@ class _LancamentoServicoDialog extends StatefulWidget {
 class _LancamentoServicoDialogState extends State<_LancamentoServicoDialog> {
   late final TextEditingController _qtd;
   late final TextEditingController _valor;
+  late final TextEditingController _descPct;
+  late final TextEditingController _descValor;
+  bool _sincDesc = false;
 
   @override
   void initState() {
     super.initState();
     _qtd = TextEditingController(text: _formatarNumero(widget.qtdInicial, 3));
     _valor = TextEditingController(text: _formatarNumero(widget.precoInicial, 2));
+    final bruto = widget.qtdInicial * widget.precoInicial;
+    final pct = bruto > 0 ? widget.descontoInicial / bruto * 100.0 : 0.0;
+    _descPct = TextEditingController(text: _formatarNumero(pct, 2));
+    _descValor = TextEditingController(text: _formatarNumero(widget.descontoInicial, 2));
   }
 
   @override
   void dispose() {
     _qtd.dispose();
     _valor.dispose();
+    _descPct.dispose();
+    _descValor.dispose();
     super.dispose();
   }
 
@@ -1843,43 +1979,111 @@ class _LancamentoServicoDialogState extends State<_LancamentoServicoDialog> {
     return double.tryParse(raw);
   }
 
+  double get _qtdNum => (_lerNumero(_qtd.text) ?? 0).clamp(0.001, 999999.0).toDouble();
+  double get _precoNum => (_lerNumero(_valor.text) ?? 0).clamp(0.0, 999999999.0).toDouble();
+  double get _bruto => _qtdNum * _precoNum;
+
+  double get _desconto {
+    final pct = _lerNumero(_descPct.text) ?? 0;
+    if (pct > 0) return (_bruto * pct / 100).clamp(0.0, _bruto).toDouble();
+    return (_lerNumero(_descValor.text) ?? 0).clamp(0.0, _bruto).toDouble();
+  }
+
+  void _syncFromPct() {
+    if (_sincDesc) return;
+    _sincDesc = true;
+    final pct = _lerNumero(_descPct.text) ?? 0;
+    _descValor.text = _formatarNumero(pct > 0 ? _bruto * pct / 100 : 0, 2);
+    _sincDesc = false;
+    setState(() {});
+  }
+
+  void _syncFromValor() {
+    if (_sincDesc) return;
+    _sincDesc = true;
+    final valor = _lerNumero(_descValor.text) ?? 0;
+    final pct = _bruto > 0 ? valor / _bruto * 100.0 : 0.0;
+    _descPct.text = _formatarNumero(pct, 2);
+    _sincDesc = false;
+    setState(() {});
+  }
+
   void _confirmar() {
     final qtd = _lerNumero(_qtd.text);
     final preco = _lerNumero(_valor.text);
     if (qtd == null || qtd <= 0 || preco == null || preco < 0) return;
-    Navigator.of(context).pop(_LancamentoServico(qtd: qtd, preco: preco));
+    Navigator.of(context).pop(
+      _LancamentoServico(qtd: qtd, preco: preco, desconto: _desconto),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
       title: Text(widget.titulo),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            widget.descricao,
-            style: const TextStyle(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _qtd,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(labelText: 'Quantidade'),
-          ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: _valor,
-            autofocus: true,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(
-              labelText: 'Valor',
-              prefixText: 'R\$ ',
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              widget.descricao,
+              style: const TextStyle(fontWeight: FontWeight.w700),
             ),
-            onSubmitted: (_) => _confirmar(),
-          ),
-        ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _qtd,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Quantidade'),
+              onChanged: (_) => _syncFromPct(),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _valor,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'Valor',
+                prefixText: 'R\$ ',
+              ),
+              onChanged: (_) => _syncFromPct(),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _descPct,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Desc. %',
+                      suffixText: '%',
+                    ),
+                    onChanged: (_) => _syncFromPct(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _descValor,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'Desc. R\$',
+                      prefixText: 'R\$ ',
+                    ),
+                    onChanged: (_) => _syncFromValor(),
+                    onSubmitted: (_) => _confirmar(),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'Total: R\$ ${(_bruto - _desconto).toStringAsFixed(2).replaceAll('.', ',')}',
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+          ],
+        ),
       ),
       actions: [
         OutlinedButton(
@@ -1890,6 +2094,77 @@ class _LancamentoServicoDialogState extends State<_LancamentoServicoDialog> {
           onPressed: _confirmar,
           child: Text(widget.confirmarLabel),
         ),
+      ],
+    );
+  }
+}
+
+class _TotaisOsBox extends StatelessWidget {
+  const _TotaisOsBox({
+    required this.pecas,
+    required this.servicos,
+    required this.vlDescPecas,
+    required this.vlDescServicos,
+    required this.fmtMoney,
+  });
+
+  final List<PecaOs> pecas;
+  final List<PecaOs> servicos;
+  final double vlDescPecas;
+  final double vlDescServicos;
+  final String Function(double) fmtMoney;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = OsTotais.fromItens(
+      pecas: pecas,
+      servicos: servicos,
+      vlDescPecas: vlDescPecas,
+      vlDescServicos: vlDescServicos,
+    );
+
+    Widget linha(String label, String valor, {bool destaque = false}) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 2),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: destaque ? 14 : 13,
+                  fontWeight: destaque ? FontWeight.w800 : FontWeight.w600,
+                  color: destaque ? AppTheme.text : AppTheme.muted,
+                ),
+              ),
+            ),
+            Text(
+              valor,
+              style: TextStyle(
+                fontSize: destaque ? 15 : 13,
+                fontWeight: FontWeight.w800,
+                color: destaque ? AppTheme.primaryBlue : AppTheme.text,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        linha('Subtotal peças', fmtMoney(t.subtotalPecas)),
+        if (t.descontoPecas > 0.009)
+          linha('Descontos peças', '- ${fmtMoney(t.descontoPecas)}'),
+        linha('Total peças', fmtMoney(t.totalPecas)),
+        const SizedBox(height: 4),
+        linha('Subtotal serviços', fmtMoney(t.subtotalServicos)),
+        if (t.descontoServicos > 0.009)
+          linha('Descontos serviços', '- ${fmtMoney(t.descontoServicos)}'),
+        linha('Total serviços', fmtMoney(t.totalServicos)),
+        const Divider(height: 14),
+        linha('Total geral', fmtMoney(t.totalGeral), destaque: true),
       ],
     );
   }

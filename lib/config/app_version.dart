@@ -1,16 +1,28 @@
 import 'package:package_info_plus/package_info_plus.dart';
 
-/// Versão do app (vem do `pubspec.yaml` / build do Codemagic).
+/// Informações de versão do aplicativo (ponto único de controle).
+///
+/// Mantenha em sincronia com a linha `version:` do pubspec.yaml.
+/// `ci/build_release_apk.ps1` **exige** essa sincronia e falha se divergir.
+/// `kAppVersion` / `kAppBuild` alimentam a checagem de atualização (GitHub Release).
+const String kAppName = 'Unitec OS';
+const String kAppVersion = '1.0.7';
+const int kAppBuild = 13;
+
+/// Texto pronto para exibição (ex.: "v1.0.7 (13)").
+const String kAppVersionLabel = 'v$kAppVersion ($kAppBuild)';
+
+/// Versão do app (pubspec / PackageInfo / build do Codemagic).
 class AppVersion {
   AppVersion._();
 
-  static String name = '1.0.0';
-  static String build = '6';
+  static String name = kAppVersion;
+  static String build = '$kAppBuild';
 
-  /// Ex.: `1.0.0 (1)`
+  /// Ex.: `1.0.7 (13)`
   static String get label => '$name ($build)';
 
-  /// Ex.: `1.0.0+1` — envio ao ERP / registro de aparelho.
+  /// Ex.: `1.0.7+13` — envio ao ERP / registro de aparelho.
   static String get full => '$name+$build';
 
   static Future<void> load() async {

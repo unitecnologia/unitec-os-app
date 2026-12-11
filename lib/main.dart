@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/app_version.dart';
-import 'package:unitec_os_app/config/device_identity.dart';
 import 'package:unitec_os_app/screens/detalhe_os_screen.dart';
 import 'package:unitec_os_app/screens/login_screen.dart';
 import 'package:unitec_os_app/screens/minhas_os_screen.dart';
@@ -10,6 +9,8 @@ import 'package:unitec_os_app/screens/nova_os_screen.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
+import 'package:unitec_os_app/update/app_updater.dart';
+import 'package:unitec_os_app/update/update_dialog.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 Future<void> main() async {
@@ -47,10 +48,22 @@ class UnitecOsApp extends StatefulWidget {
 }
 
 class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
+  final _navigatorKey = GlobalKey<NavigatorState>();
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _verificarAtualizacao());
+  }
+
+  /// Ao abrir o app (no máximo 1x a cada 24 h): oferta a versão nova da GitHub Release.
+  Future<void> _verificarAtualizacao() async {
+    final release = await AppUpdater.instance.verificar();
+    if (release == null || !mounted) return;
+    final ctx = _navigatorKey.currentContext;
+    if (ctx == null || !ctx.mounted) return;
+    await mostrarAtualizacaoDisponivel(ctx, release);
   }
 
   @override
@@ -74,6 +87,7 @@ class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
 
     return MaterialApp(
       title: 'Unitec OS',
+      navigatorKey: _navigatorKey,
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light,
       initialRoute: initial,

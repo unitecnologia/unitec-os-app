@@ -47,3 +47,13 @@ app.*.map.json
 # Local screenshots / run artifacts
 print_*.png
 flutter_run.pid
+
+# APK local / assinatura local (keystore NÃO versionar)
+/dist/
+android/key.properties
+android/local.properties
+*.p12
+*.jks
+*.keystore
+ci/*.p12
+ci/*.jks

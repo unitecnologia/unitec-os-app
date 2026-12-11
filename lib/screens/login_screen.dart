@@ -9,6 +9,8 @@ import 'package:unitec_os_app/services/auth_service.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
+import 'package:unitec_os_app/update/app_updater.dart';
+import 'package:unitec_os_app/update/update_dialog.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -28,6 +30,7 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _manterConectado = false;
   bool _carregando = false;
   bool _aparelhoAprovado = false;
+  bool _consultandoAtualizacao = false;
   String? _pairingCode;
   String? _statusAparelho;
   String? _erro;
@@ -351,7 +354,9 @@ class _LoginScreenState extends State<LoginScreen> {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      const SizedBox(height: 22),
+                      const SizedBox(height: 10),
+                      Center(child: _botaoAtualizar()),
+                      const SizedBox(height: 18),
                       if (_erro != null) ...[
                         Text(
                           _erro!,
@@ -511,6 +516,85 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _consultarAtualizacao() async {
+    if (_consultandoAtualizacao) return;
+    setState(() => _consultandoAtualizacao = true);
+    try {
+      final resultado = await AppUpdater.instance.consultar(forcar: true);
+      if (!mounted) return;
+      setState(() => _consultandoAtualizacao = false);
+      final release = resultado.release;
+      if (release != null) {
+        await mostrarAtualizacaoDisponivel(context, release);
+        return;
+      }
+      if (!mounted) return;
+      final msg = resultado.falhou
+          ? 'Não foi possível consultar a atualização. Verifique a internet.'
+          : 'O aplicativo já está na versão mais recente.';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _consultandoAtualizacao = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Não foi possível consultar a atualização. Verifique a internet.',
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _botaoAtualizar() {
+    return Material(
+      color: AppTheme.primaryBlue.withValues(alpha: 0.12),
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        onTap: _consultandoAtualizacao ? null : _consultarAtualizacao,
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: AppTheme.primaryBlue.withValues(alpha: 0.35),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_consultandoAtualizacao)
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: AppTheme.primaryBlue,
+                  ),
+                )
+              else
+                const Icon(
+                  Icons.system_update_alt,
+                  size: 14,
+                  color: AppTheme.primaryBlue,
+                ),
+              const SizedBox(width: 5),
+              const Text(
+                'Atualizar',
+                style: TextStyle(
+                  color: AppTheme.primaryBlue,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

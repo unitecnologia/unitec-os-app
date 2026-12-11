@@ -30,6 +30,14 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
   final _cidade = TextEditingController();
   final _uf = TextEditingController();
   final _equipamento = TextEditingController();
+  final _modelo = TextEditingController();
+  final _ano = TextEditingController();
+  final _numeroSerie = TextEditingController();
+  final _placa = TextEditingController();
+  final _km = TextEditingController();
+  final _cor = TextEditingController();
+  final _chassi = TextEditingController();
+  final _descricao2 = TextEditingController();
   final _problema = TextEditingController();
 
   final _clienteFocus = FocusNode();
@@ -76,6 +84,14 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     _cidade.dispose();
     _uf.dispose();
     _equipamento.dispose();
+    _modelo.dispose();
+    _ano.dispose();
+    _numeroSerie.dispose();
+    _placa.dispose();
+    _km.dispose();
+    _cor.dispose();
+    _chassi.dispose();
+    _descricao2.dispose();
     _problema.dispose();
     _clienteFocus.dispose();
     _cpfCnpjFocus.dispose();
@@ -336,6 +352,7 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
 
     setState(() => _salvando = true);
     try {
+      final kmDigits = _somenteDigitos(_km.text);
       final result = await _osService.criarOs(
         clienteId: _clienteId,
         cliente: nome,
@@ -350,6 +367,14 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
         cidade: _cidade.text,
         uf: _uf.text,
         equipamento: _equipamento.text,
+        modelo: _modelo.text,
+        ano: _ano.text,
+        numeroSerie: _numeroSerie.text,
+        placa: _placa.text,
+        km: kmDigits.isEmpty ? null : int.tryParse(kmDigits),
+        cor: _cor.text,
+        chassi: _chassi.text,
+        descricao2: _descricao2.text,
         problema: _problema.text,
       );
       if (!mounted) return;
@@ -617,12 +642,119 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
               ),
             ],
           ),
+          const SizedBox(height: 18),
+          const Text(
+            'Equipamento / Veículo',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w800,
+              color: AppTheme.text,
+            ),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Campos opcionais — mesmos do ERP (aba Equipamento).',
+            style: TextStyle(color: AppTheme.muted, fontSize: 12),
+          ),
           const SizedBox(height: 12),
           _campo(
             controller: _equipamento,
-            label: 'Equipamento',
+            label: 'Equipamento / Marca',
             campoKey: 'equipamento',
             textCapitalization: TextCapitalization.characters,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: _campo(
+                  controller: _modelo,
+                  label: 'Modelo',
+                  campoKey: 'modelo',
+                  textCapitalization: TextCapitalization.characters,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _campo(
+                  controller: _ano,
+                  label: 'Ano',
+                  campoKey: 'ano',
+                  keyboardType: TextInputType.text,
+                  maxLength: 12,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _campo(
+                  controller: _placa,
+                  label: 'Placa',
+                  campoKey: 'placa',
+                  textCapitalization: TextCapitalization.characters,
+                  maxLength: 8,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9]')),
+                    LengthLimitingTextInputFormatter(7),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _campo(
+                  controller: _km,
+                  label: 'KM',
+                  campoKey: 'km',
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [
+                    FilteringTextInputFormatter.digitsOnly,
+                    LengthLimitingTextInputFormatter(7),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _campo(
+            controller: _numeroSerie,
+            label: 'Nº Série / IMEI',
+            campoKey: 'numeroSerie',
+            textCapitalization: TextCapitalization.characters,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _campo(
+                  controller: _cor,
+                  label: 'Cor',
+                  campoKey: 'cor',
+                  textCapitalization: TextCapitalization.characters,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 2,
+                child: _campo(
+                  controller: _chassi,
+                  label: 'Chassi',
+                  campoKey: 'chassi',
+                  textCapitalization: TextCapitalization.characters,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          _campo(
+            controller: _descricao2,
+            label: 'Complemento',
+            campoKey: 'descricao2',
+            textCapitalization: TextCapitalization.characters,
+            maxLines: 2,
           ),
           const SizedBox(height: 12),
           _campo(

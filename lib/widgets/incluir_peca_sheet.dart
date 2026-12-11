@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:unitec_os_app/services/os_service.dart';
+import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/ui/fv_brand.dart';
 import 'package:unitec_os_app/ui/fv_format.dart';
 
@@ -16,6 +17,7 @@ class IncluirPecaResult {
 }
 
 /// Modal de inclusão de peça com quantidade e desconto (layout Força de Vendas).
+/// Estoque: exibe disponível (físico − reservas FV). Não baixa estoque.
 class IncluirPecaSheet extends StatefulWidget {
   const IncluirPecaSheet({
     super.key,
@@ -24,6 +26,7 @@ class IncluirPecaSheet extends StatefulWidget {
     this.quantidadeInicial = 1,
     this.descontoPctInicial = 0,
     this.descontoValorInicial = 0,
+    this.qtdJaNaOs = 0,
   });
 
   final ProdutoResumo produto;
@@ -31,11 +34,14 @@ class IncluirPecaSheet extends StatefulWidget {
   final double quantidadeInicial;
   final double descontoPctInicial;
   final double descontoValorInicial;
+  /// Quantidade já lançada deste produto na OS (para alerta de disponível).
+  final double qtdJaNaOs;
 
   static Future<IncluirPecaResult?> abrir(
     BuildContext context, {
     required ProdutoResumo produto,
     String confirmLabel = 'Incluir item',
+    double qtdJaNaOs = 0,
   }) {
     return showModalBottomSheet<IncluirPecaResult>(
       context: context,
@@ -44,6 +50,7 @@ class IncluirPecaSheet extends StatefulWidget {
       builder: (_) => IncluirPecaSheet(
         produto: produto,
         confirmLabel: confirmLabel,
+        qtdJaNaOs: qtdJaNaOs,
       ),
     );
   }
@@ -58,6 +65,7 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
   late final TextEditingController _descValor;
   late final double _precoUnitario;
   bool _sincDesc = false;
+  bool _confirmando = false;
 
   String _fmtNum(double v) => v.toStringAsFixed(2).replaceAll('.', ',');
 
@@ -93,6 +101,12 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
     if (pct > 0) return (_bruto * pct / 100).clamp(0.0, _bruto).toDouble();
     return _parseNum(_descValor.text).clamp(0.0, _bruto).toDouble();
   }
+
+  double get _qtdTotalPrevista => widget.qtdJaNaOs + _quantidade;
+
+  bool get _excedeDisponivel =>
+      !widget.produto.isServico &&
+      _qtdTotalPrevista > widget.produto.estoqueDisponivel + 0.0005;
 
   void _syncFromPct() {
     if (_sincDesc) return;
@@ -150,9 +164,62 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
     );
   }
 
-  void _confirmar() {
+  Future<void> _confirmar() async {
+    if (_confirmando) return;
     final qtd = _quantidade;
     if (qtd <= 0) return;
+
+    // Reserva OS respeita o parâmetro da empresa (mesmo do ERP).
+    // ON  → bloqueia inclusão acima do disponível (físico − reservas).
+    // OFF → avisa e permite continuar; API ainda reserva no sync.
+    if (_excedeDisponivel) {
+      final disp = fmtEstoque(widget.produto.estoqueDisponivel);
+      if (AppSession.bloquearEstoqueNegativo) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Estoque insuficiente'),
+            content: Text(
+              'Disponível: $disp (após reservas).\n\n'
+              'A empresa bloqueia estoque negativo. Ajuste a quantidade '
+              'ou escolha outra peça.',
+            ),
+            actions: [
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+        return;
+      }
+
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Estoque'),
+          content: Text(
+            'Quantidade acima do disponível ($disp, após reservas).\n\n'
+            'Ao sincronizar a peça é reservada; a baixa física só no faturamento do ERP.\n\n'
+            'Continuar?',
+          ),
+          actions: [
+            OutlinedButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Continuar'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !mounted) return;
+    }
+
+    _confirmando = true;
     Navigator.pop(
       context,
       IncluirPecaResult(
@@ -166,6 +233,7 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
   @override
   Widget build(BuildContext context) {
     final bottom = MediaQuery.viewInsetsOf(context).bottom;
+    final p = widget.produto;
 
     return Padding(
       padding: EdgeInsets.only(bottom: bottom),
@@ -187,7 +255,7 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
                   children: [
                     Expanded(
                       child: Text(
-                        widget.produto.descricao,
+                        p.descricao,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
@@ -210,20 +278,68 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(color: const Color(0xFFE2E8F0)),
                   ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  child: Column(
                     children: [
-                      const Text(
-                        'Preço unitário (bloqueado)',
-                        style: TextStyle(color: Colors.black54),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text(
+                            'Preço unitário (bloqueado)',
+                            style: TextStyle(color: Colors.black54),
+                          ),
+                          Text(
+                            brMoney(_precoUnitario),
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              color: FvBrand.blue,
+                            ),
+                          ),
+                        ],
                       ),
-                      Text(
-                        brMoney(_precoUnitario),
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w800,
-                          color: FvBrand.blue,
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Atual ${fmtEstoque(p.estoque)}',
+                              style: const TextStyle(fontSize: 12, color: Colors.black54),
+                            ),
+                          ),
+                          Expanded(
+                            child: Text(
+                              'Res. ${fmtEstoque(p.estoqueReservado)}',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 12, color: Colors.black54),
+                            ),
+                          ),
+                          Expanded(
+                            child: Text(
+                              'Disp. ${fmtEstoque(p.estoqueDisponivel)}',
+                              textAlign: TextAlign.right,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _excedeDisponivel
+                                    ? const Color(0xFFB91C1C)
+                                    : FvBrand.estoqueDisponivel,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (_excedeDisponivel) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          AppSession.bloquearEstoqueNegativo
+                              ? 'Acima do disponível. Sync reserva; faturamento poderá bloquear a baixa.'
+                              : 'Acima do disponível. Sync reserva; baixa física só no faturamento.',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Color(0xFFB91C1C),
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                 ),

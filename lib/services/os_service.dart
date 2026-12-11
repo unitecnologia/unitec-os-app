@@ -152,6 +152,76 @@ class OsService {
     return buscarProdutos(termo, tipo: 'servico');
   }
 
+  /// Histórico de OS do técnico (scoped no ERP) + cache local offline.
+  Future<List<OrdemServico>> buscarHistorico({
+    int? clienteId,
+    String clienteNome = '',
+    String equipamento = '',
+    String placa = '',
+    int? excluirId,
+    int limit = 40,
+  }) async {
+    final locais = await _db.buscarHistoricoLocal(
+      clienteId: clienteId,
+      clienteNome: clienteNome,
+      equipamento: equipamento,
+      placa: placa,
+      excluirId: excluirId,
+      limit: limit,
+    );
+
+    if (!SyncService.instance.podeTentarErp) {
+      return locais;
+    }
+
+    final params = <String>['limit=$limit', 'page=1'];
+    if (clienteId != null && clienteId > 0) {
+      params.add('cliente_id=$clienteId');
+    } else if (clienteNome.trim().isNotEmpty) {
+      params.add('cliente=${Uri.encodeQueryComponent(clienteNome.trim())}');
+    }
+    if (equipamento.trim().isNotEmpty) {
+      params.add('equipamento=${Uri.encodeQueryComponent(equipamento.trim())}');
+    }
+    if (placa.trim().isNotEmpty) {
+      params.add('placa=${Uri.encodeQueryComponent(placa.trim())}');
+    }
+    if (excluirId != null && excluirId > 0) {
+      params.add('excluir_id=$excluirId');
+    }
+
+    try {
+      final json = await _client.getJson('/ordens?${params.join('&')}');
+      final data = json['data'];
+      if (data is! List) return locais;
+      final remotos = data
+          .whereType<Map>()
+          .map((e) => OrdemServico.fromJson(Map<String, dynamic>.from(e)))
+          .toList();
+      for (final os in remotos) {
+        await _db.upsertFromServer(os);
+      }
+      return _mesclarHistorico(locais, remotos, limit: limit);
+    } on ApiException {
+      return locais;
+    }
+  }
+
+  List<OrdemServico> _mesclarHistorico(
+    List<OrdemServico> locais,
+    List<OrdemServico> remotos, {
+    required int limit,
+  }) {
+    final map = <String, OrdemServico>{};
+    for (final os in [...remotos, ...locais]) {
+      map.putIfAbsent(os.key, () => os);
+    }
+    final lista = map.values.toList()
+      ..sort((a, b) => b.dataHora.compareTo(a.dataHora));
+    if (lista.length <= limit) return lista;
+    return lista.sublist(0, limit);
+  }
+
   Future<({OrdemServico os, bool clienteCriado, bool offline})> criarOs({
     int? clienteId,
     required String cliente,
@@ -166,6 +236,14 @@ class OsService {
     String cidade = '',
     String uf = '',
     String equipamento = '',
+    String modelo = '',
+    String ano = '',
+    String numeroSerie = '',
+    String placa = '',
+    int? km,
+    String cor = '',
+    String chassi = '',
+    String descricao2 = '',
     String problema = '',
   }) async {
     final agora = DateTime.now();
@@ -186,6 +264,7 @@ class OsService {
     final localUuid = _db.newLocalUuid();
     await DeviceIdentity.ensureReady();
 
+    final placaNorm = placa.trim().toUpperCase().replaceAll(RegExp(r'[\s\-]'), '');
     final body = OsCreateVinculo.corpo(
       localUuid: localUuid,
       deviceUuid: DeviceIdentity.uuid,
@@ -203,6 +282,14 @@ class OsService {
       'cidade': cidade.trim(),
       'uf': uf.trim().toUpperCase(),
       'equipamento': equipamento.trim(),
+      'modelo': modelo.trim(),
+      'ano': ano.trim(),
+      'numero_serie': numeroSerie.trim(),
+      'placa': placaNorm,
+      if (km != null) 'km': km,
+      'cor': cor.trim(),
+      'chassi': chassi.trim(),
+      'descricao2': descricao2.trim(),
       'problema': problema.trim(),
       },
     );
@@ -250,10 +337,19 @@ class OsService {
       localUuid: localUuid,
       numero: 'OFF-$short',
       numeroOffline: 'OFF-$short',
+      clienteId: clienteId,
       cliente: cliente.trim().toUpperCase(),
       telefone: telefone.trim(),
       endereco: enderecoExibicao,
       equipamento: equipamento.trim().toUpperCase(),
+      modelo: modelo.trim().toUpperCase(),
+      ano: ano.trim(),
+      numeroSerie: numeroSerie.trim().toUpperCase(),
+      placa: placaNorm,
+      km: km,
+      cor: cor.trim().toUpperCase(),
+      chassi: chassi.trim().toUpperCase(),
+      descricao2: descricao2.trim().toUpperCase(),
       problema: problema.trim(),
       servico: equipamento.trim().toUpperCase(),
       status: 'Pendente',
@@ -442,12 +538,39 @@ class OsService {
     return gravada;
   }
 
+  Future<List<Map<String, dynamic>>> listarMidiasRemotas(int osId) async {
+    if (!SyncService.instance.podeTentarErp) return [];
+    try {
+      final json = await _client.getJson('/ordens/$osId/midias');
+      final data = json['data'];
+      if (data is! List) return [];
+      return data
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((e) => '${e['url'] ?? ''}'.trim().isNotEmpty)
+          .toList();
+    } on ApiException {
+      return [];
+    }
+  }
+
   Future<OrdemServico> atualizarAtendimento({
     required OrdemServico os,
     String? status,
     String? horaInicio,
     String? servicoRealizado,
     String? observacoes,
+    String? equipamento,
+    String? modelo,
+    String? ano,
+    String? numeroSerie,
+    String? placa,
+    int? km,
+    bool clearKm = false,
+    String? cor,
+    String? chassi,
+    String? descricao2,
+    String? problema,
     List<PecaOs>? pecas,
     List<PecaOs>? servicos,
     bool iniciar = false,
@@ -467,6 +590,17 @@ class OsService {
       horaInicio: horaInicio ?? os.horaInicio,
       servicoRealizado: servicoRealizado ?? os.servicoRealizado,
       observacao: observacoes ?? os.observacao,
+      equipamento: equipamento ?? os.equipamento,
+      modelo: modelo ?? os.modelo,
+      ano: ano ?? os.ano,
+      numeroSerie: numeroSerie ?? os.numeroSerie,
+      placa: placa ?? os.placa,
+      km: km,
+      clearKm: clearKm,
+      cor: cor ?? os.cor,
+      chassi: chassi ?? os.chassi,
+      descricao2: descricao2 ?? os.descricao2,
+      problema: problema ?? os.problema,
       pecas: pecas ?? os.pecas,
       servicos: servicos ?? os.servicos,
       dirty: true,
@@ -496,13 +630,29 @@ class OsService {
       return next;
     }
 
+    // Finalizar sempre passa pela fila (update → mídias → finalizar), online ou offline.
+    if (gravado.finalizar) {
+      try {
+        final apos = await SyncService.instance.encaminharParaFaturamento(next.localUuid!);
+        SyncService.instance.marcarErpAlcancavel();
+        return apos ?? next;
+      } on ApiException catch (e) {
+        if (e.isAuth || e.isOsBloqueada) rethrow;
+        if (e.isOffline) SyncService.instance.marcarErpInalcancavel();
+        if (!e.isOffline) rethrow;
+      } catch (_) {
+        SyncService.instance.marcarErpInalcancavel();
+      }
+      return next;
+    }
+
     try {
       final json = await _client.putJson(
         '/ordens/${next.id}',
         body: _corpoAtendimento(
           next,
           iniciar: gravado.iniciar,
-          finalizar: gravado.finalizar,
+          finalizar: false,
         ),
       );
       final data = json['data'];
@@ -516,7 +666,7 @@ class OsService {
             serverOs.copyWith(localUuid: next.localUuid, pendingSync: false, dirty: false);
       }
     } on ApiException catch (e) {
-      if (e.isAuth) rethrow;
+      if (e.isAuth || e.isOsBloqueada) rethrow;
       if (e.isOffline) SyncService.instance.marcarErpInalcancavel();
       if (!e.isOffline) rethrow;
     } catch (_) {
@@ -531,11 +681,16 @@ class OsService {
     required bool iniciar,
     required bool finalizar,
   }) {
+    final status = os.status.trim();
+    final statusEnvio =
+        (!finalizar && (status == 'Pendente' || status == 'Em andamento')) ? status : null;
+
     return {
-      'status': os.status,
+      if (statusEnvio != null) 'status': statusEnvio,
       if (!iniciar && os.horaInicio != null) 'hora_inicio': os.horaInicio,
       'servico_realizado': os.servicoRealizado,
       'observacoes': os.observacao,
+      ...os.equipamentoToApi(),
       'pecas': os.pecas.map((e) => e.toJson()).toList(),
       'servicos': os.servicos.map((e) => e.toJson()).toList(),
       if (iniciar) 'iniciar_atendimento': true,
@@ -553,8 +708,37 @@ class OsService {
       localUuid = (await _db.getByKey('s:${os.id}'))?.localUuid;
     }
     localUuid ??= _db.newLocalUuid();
-    final next = os.copyWith(localUuid: localUuid, dirty: true, pendingSync: true);
+
     final database = await _db.db;
+    final existentes = await database.query(
+      'ordens',
+      columns: ['numero_offline', 'numero'],
+      where: 'local_uuid = ?',
+      whereArgs: [localUuid],
+      limit: 1,
+    );
+    final offlineExistente = existentes.isEmpty
+        ? null
+        : '${existentes.first['numero_offline'] ?? ''}'.trim();
+    final numeroAtual = existentes.isEmpty
+        ? os.numero
+        : '${existentes.first['numero'] ?? os.numero}';
+    final numeroOffline = () {
+      final doModelo = (os.numeroOffline ?? '').trim();
+      if (doModelo.isNotEmpty) return doModelo;
+      if (offlineExistente != null && offlineExistente.isNotEmpty) {
+        return offlineExistente;
+      }
+      if (numeroAtual.startsWith('OFF-')) return numeroAtual;
+      return null;
+    }();
+
+    final next = os.copyWith(
+      localUuid: localUuid,
+      numeroOffline: numeroOffline,
+      dirty: true,
+      pendingSync: true,
+    );
 
     await database.insert(
       'ordens',
@@ -562,10 +746,19 @@ class OsService {
         'local_uuid': localUuid,
         'server_id': next.id,
         'numero': next.numero,
+        'numero_offline': numeroOffline,
         'cliente': next.cliente,
         'telefone': next.telefone,
         'endereco': next.endereco,
         'equipamento': next.equipamento,
+        'modelo': next.modelo,
+        'ano': next.ano,
+        'numero_serie': next.numeroSerie,
+        'placa': next.placa,
+        'km': next.km,
+        'cor': next.cor,
+        'chassi': next.chassi,
+        'descricao2': next.descricao2,
         'problema': next.problema,
         'status': next.status,
         'data_hora': next.dataHora,

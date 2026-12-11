@@ -77,7 +77,7 @@ class _SelecionarProdutoSheetState extends State<SelecionarProdutoSheet> {
 
   void _onChanged(String _) {
     _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 280), _buscar);
+    _debounce = Timer(const Duration(milliseconds: 180), _buscar);
   }
 
   Future<void> _escanear() async {

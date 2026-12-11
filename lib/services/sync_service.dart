@@ -250,32 +250,79 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<int> _pullOrdens() async {
-    final json = await _client.getJson('/ordens');
-    final data = json['data'];
-    if (data is! List) return 0;
+    final since = await _db.metaGet('ordens_pulled_at');
+    var page = 1;
     var n = 0;
-    for (final item in data) {
-      if (item is! Map) continue;
-      final os = OrdemServico.fromJson(Map<String, dynamic>.from(item));
-      await _db.upsertFromServer(os);
-      n++;
+    String? pulledAt;
+    const limit = 200;
+
+    while (true) {
+      final qs = StringBuffer('/ordens?limit=$limit&page=$page');
+      if (since != null && since.isNotEmpty) {
+        qs.write('&since=${Uri.encodeQueryComponent(since)}');
+      }
+      final json = await _client.getJson(qs.toString(), timeout: const Duration(seconds: 60));
+      final data = json['data'];
+      if (data is! List) break;
+      for (final item in data) {
+        if (item is! Map) continue;
+        final os = OrdemServico.fromJson(Map<String, dynamic>.from(item));
+        await _db.upsertFromServer(os);
+        n++;
+      }
+      final meta = json['meta'];
+      if (meta is Map) {
+        final pa = '${meta['pulled_at'] ?? ''}'.trim();
+        if (pa.isNotEmpty) pulledAt = pa;
+        final hasMore = meta['has_more'] == true;
+        if (!hasMore) break;
+      } else {
+        break;
+      }
+      page++;
+      if (page > 50) break;
     }
+
+    await _db.metaSet(
+      'ordens_pulled_at',
+      pulledAt ?? DateTime.now().toUtc().toIso8601String(),
+    );
     return n;
   }
 
   bool _catalogoPulling = false;
 
-  /// Retorna true se o catálogo foi gravado localmente.
+  /// Retorna true se o catálogo está ok localmente (baixado ou 304).
   Future<bool> _pullCatalogo() async {
     if (!podeTentarErp || _catalogoPulling) {
       return await _db.catalogoSincronizado();
     }
     _catalogoPulling = true;
     try {
-      final json = await _client.getJson(
-        '/sync/pull',
+      final since = await _db.metaGet('catalog_synced_at');
+      final etag = await _db.metaGet('catalog_etag');
+      final qs = (since != null && since.isNotEmpty)
+          ? '/sync/pull?since=${Uri.encodeQueryComponent(since)}'
+          : '/sync/pull';
+      final headers = <String, String>{};
+      if (etag != null && etag.isNotEmpty) {
+        headers['If-None-Match'] = '"$etag"';
+      }
+
+      final res = await _client.getRaw(
+        qs,
         timeout: const Duration(seconds: 90),
+        headers: headers,
       );
+
+      if (res.isNotModified) {
+        if (res.etag != null && res.etag!.isNotEmpty) {
+          await _db.metaSet('catalog_etag', res.etag!);
+        }
+        return true;
+      }
+
+      final json = res.body;
       final data = json['data'];
       if (data is! Map) return false;
       final map = Map<String, dynamic>.from(data);
@@ -294,11 +341,29 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       final grupos = (map['grupos'] is List)
           ? (map['grupos'] as List).map((e) => '$e'.trim()).where((e) => e.isNotEmpty).toList()
           : <String>[];
-      await _db.replaceCatalogo(
-        clientes: clientes,
-        produtos: produtos,
-        grupos: grupos,
-      );
+
+      final full = json['full'] == true || map['full'] == true || since == null;
+      final pulledAt = '${json['pulled_at'] ?? ''}'.trim();
+      final newEtag = res.etag;
+
+      if (full || !(await _db.catalogoSincronizado())) {
+        await _db.replaceCatalogo(
+          clientes: clientes,
+          produtos: produtos,
+          grupos: grupos,
+          pulledAt: pulledAt.isEmpty ? null : pulledAt,
+          etag: newEtag,
+        );
+      } else {
+        await _db.upsertCatalogo(
+          clientes: clientes,
+          produtos: produtos,
+          grupos: grupos,
+          replaceGrupos: grupos.isNotEmpty,
+          pulledAt: pulledAt.isEmpty ? null : pulledAt,
+          etag: newEtag,
+        );
+      }
       return true;
     } on ApiException catch (e) {
       if (e.isOffline) marcarErpInalcancavel();
@@ -399,6 +464,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         final finalizar = map['finalizar'] == true;
         final temMidia = await _temMidiaPendente(localUuid);
         if (finalizar && temMidia) {
+          // Envia dados do atendimento SEM finalizar e SEM status "Em faturamento".
           final enviou = await _enviarUpdate(localUuid, map, incluirFinalizar: false);
           if (!enviou) continue;
           await (await _db.db).update(
@@ -406,7 +472,6 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
             {
               'payload_json': jsonEncode({
                 'id': map['id'],
-                'status': map['status'],
                 'finalizar': true,
               }),
             },
@@ -424,6 +489,11 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
+        if (e.isOsBloqueada) {
+          // Já reconciliado em _enviarUpdate — segue a fila.
+          _lastError = e.message;
+          continue;
+        }
         if (e.isOffline) marcarErpInalcancavel();
         _lastError = e.message;
         break;
@@ -456,6 +526,11 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
+        if (e.isOsBloqueada) {
+          await _db.removeQueueItem(id);
+          _lastError = e.message;
+          continue;
+        }
         if (e.isOffline) marcarErpInalcancavel();
         _lastError = e.message;
         break;
@@ -489,6 +564,10 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
+        if (e.isOsBloqueada) {
+          _lastError = e.message;
+          continue;
+        }
         if (e.isOffline) marcarErpInalcancavel();
         _lastError = e.message;
         break;
@@ -541,6 +620,14 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
           'cidade': '${map['cidade'] ?? ''}'.trim(),
           'uf': '${map['uf'] ?? ''}'.trim(),
           'equipamento': '${map['equipamento'] ?? ''}'.trim(),
+          'modelo': '${map['modelo'] ?? ''}'.trim(),
+          'ano': '${map['ano'] ?? ''}'.trim(),
+          'numero_serie': '${map['numero_serie'] ?? ''}'.trim(),
+          'placa': '${map['placa'] ?? ''}'.trim(),
+          if (map['km'] != null) 'km': map['km'],
+          'cor': '${map['cor'] ?? ''}'.trim(),
+          'chassi': '${map['chassi'] ?? ''}'.trim(),
+          'descricao2': '${map['descricao2'] ?? ''}'.trim(),
           'problema': '${map['problema'] ?? ''}'.trim(),
         },
       ),
@@ -577,23 +664,83 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
     final serverId = local?.id;
     if (serverId == null) return false;
 
+    final statusEnvio = _statusOperacionalParaEnvio(map['status']);
     final body = <String, dynamic>{
-      if (map['status'] != null) 'status': map['status'],
+      if (statusEnvio != null) 'status': statusEnvio,
       if (map['hora_inicio'] != null) 'hora_inicio': map['hora_inicio'],
       if (map['servico_realizado'] != null) 'servico_realizado': map['servico_realizado'],
       if (map['observacoes'] != null) 'observacoes': map['observacoes'],
+      if (map['equipamento'] != null) 'equipamento': map['equipamento'],
+      if (map['modelo'] != null) 'modelo': map['modelo'],
+      if (map['ano'] != null) 'ano': map['ano'],
+      if (map['numero_serie'] != null) 'numero_serie': map['numero_serie'],
+      if (map['placa'] != null) 'placa': map['placa'],
+      if (map.containsKey('km')) 'km': map['km'],
+      if (map['cor'] != null) 'cor': map['cor'],
+      if (map['chassi'] != null) 'chassi': map['chassi'],
+      if (map['descricao2'] != null) 'descricao2': map['descricao2'],
+      if (map['problema'] != null) 'problema': map['problema'],
       if (map['pecas'] != null) 'pecas': map['pecas'],
       if (map['servicos'] != null) 'servicos': map['servicos'],
       if (map['iniciar_atendimento'] == true) 'iniciar_atendimento': true,
       if (incluirFinalizar && map['finalizar'] == true) 'finalizar': true,
     };
-    final json = await _client.putJson('/ordens/$serverId', body: body);
-    final data = json['data'];
-    if (data is Map && (incluirFinalizar || map['finalizar'] != true)) {
-      final serverOs = OrdemServico.fromJson(Map<String, dynamic>.from(data));
-      await _db.markSynced(localUuid, serverOs);
+
+    try {
+      final json = await _client.putJson('/ordens/$serverId', body: body);
+      final data = json['data'];
+      if (data is Map && (incluirFinalizar || map['finalizar'] != true)) {
+        final serverOs = OrdemServico.fromJson(Map<String, dynamic>.from(data));
+        await _db.markSynced(localUuid, serverOs);
+      }
+      return true;
+    } on ApiException catch (e) {
+      if (e.isOsBloqueada) {
+        await _reconciliarOsBloqueada(localUuid, serverId);
+      }
+      rethrow;
     }
-    return true;
+  }
+
+  /// Só envia labels operacionais. "Em faturamento"/fechamento exigem fluxo oficial.
+  String? _statusOperacionalParaEnvio(dynamic raw) {
+    final status = '$raw'.trim();
+    if (status == 'Pendente' || status == 'Em andamento') return status;
+    return null;
+  }
+
+  /// OS faturada / trava fiscal: alinha cache local com o ERP e tira da fila.
+  Future<void> _reconciliarOsBloqueada(String localUuid, int serverId) async {
+    try {
+      final json = await _client.getJson('/ordens/$serverId');
+      final data = json['data'];
+      if (data is Map) {
+        final serverOs = OrdemServico.fromJson(Map<String, dynamic>.from(data));
+        await _db.markSynced(localUuid, serverOs);
+      }
+    } catch (_) {
+      // Mantém fila se o GET também falhar.
+      return;
+    }
+    final database = await _db.db;
+    await database.delete(
+      'sync_queue',
+      where: 'local_uuid = ? AND tipo = ?',
+      whereArgs: [localUuid, 'update'],
+    );
+    await refreshPending();
+  }
+
+  /// Encaminha para faturamento na ordem: update → mídias → finalizar.
+  /// Usado no caminho online para não adiantar `finalizar` às fotos/assinatura.
+  Future<OrdemServico?> encaminharParaFaturamento(String localUuid) async {
+    if (localUuid.isEmpty) return null;
+    if (!podeTentarErp) {
+      await refreshPending();
+      return _db.getByKey('l:$localUuid');
+    }
+    await sincronizar(forcePull: false);
+    return _db.getByKey('l:$localUuid');
   }
 
   /// Envia a mídia. `false` = ainda sem server_id, item permanece na fila.
@@ -618,13 +765,20 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
     final nome = arquivo.uri.pathSegments.isNotEmpty
         ? arquivo.uri.pathSegments.last
         : (tipo == 'assinatura' ? 'assinatura.png' : 'foto.jpg');
-    await _client.postMultipart(
-      tipo == 'assinatura' ? '/ordens/$serverId/assinatura' : '/ordens/$serverId/fotos',
-      fieldName: tipo == 'assinatura' ? 'assinatura' : 'foto',
-      bytes: bytes,
-      filename: nome,
-      contentType: tipo == 'assinatura' ? 'image/png' : 'image/jpeg',
-    );
+    try {
+      await _client.postMultipart(
+        tipo == 'assinatura' ? '/ordens/$serverId/assinatura' : '/ordens/$serverId/fotos',
+        fieldName: tipo == 'assinatura' ? 'assinatura' : 'foto',
+        bytes: bytes,
+        filename: nome,
+        contentType: tipo == 'assinatura' ? 'image/png' : 'image/jpeg',
+      );
+    } on ApiException catch (e) {
+      if (e.isOsBloqueada) {
+        await _reconciliarOsBloqueada(localUuid, serverId);
+      }
+      rethrow;
+    }
     await marcador.writeAsString(DateTime.now().toIso8601String(), flush: true);
     return true;
   }

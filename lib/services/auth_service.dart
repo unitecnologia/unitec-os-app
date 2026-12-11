@@ -1,6 +1,7 @@
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/erp_url.dart';
 import 'package:unitec_os_app/config/app_version.dart';
+import 'package:unitec_os_app/data/local/app_database.dart';
 import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 
@@ -200,7 +201,17 @@ class AuthService {
     AppSession.vendedorId = userMap['vendedor_id'] is int
         ? userMap['vendedor_id'] as int
         : int.tryParse('${userMap['vendedor_id'] ?? ''}');
+    AppSession.bloquearEstoqueNegativo =
+        userMap['bloquear_estoque_negativo'] == true ||
+            userMap['bloquear_estoque_negativo'] == 1;
     await AppSession.persist();
+    // Novo login: força pull completo do catálogo (ETag/since do usuário anterior).
+    try {
+      final db = AppDatabase.instance;
+      await db.metaSet('catalog_etag', '');
+      await db.metaSet('catalog_synced_at', '');
+      await db.metaSet('ordens_pulled_at', '');
+    } catch (_) {}
   }
 
   Future<void> logout() async {

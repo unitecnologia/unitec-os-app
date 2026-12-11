@@ -18,8 +18,40 @@ class ApiException implements Exception {
   /// Rede, timeout, DNS ou túnel — o ERP não respondeu.
   bool get isOffline => statusCode == null;
 
+  bool get isNotModified => statusCode == 304;
+
+  /// OS faturada, cancelada ou com trava fiscal — não deve continuar suja na fila.
+  bool get isOsBloqueada {
+    final m = message.toLowerCase();
+    return m.contains('faturada') ||
+        m.contains('cancelada não pode') ||
+        m.contains('cancelada nao pode') ||
+        m.contains('nfs-e') ||
+        m.contains('nf-e') ||
+        m.contains('nfc-e') ||
+        m.contains('operação fiscal') ||
+        m.contains('operacao fiscal') ||
+        m.contains('não pode ser finalizada ou cancelada') ||
+        m.contains('nao pode ser finalizada ou cancelada') ||
+        m.contains('fluxo oficial no erp');
+  }
+
   @override
   String toString() => message;
+}
+
+class ApiResponse {
+  const ApiResponse({
+    required this.statusCode,
+    required this.body,
+    this.etag,
+  });
+
+  final int statusCode;
+  final Map<String, dynamic> body;
+  final String? etag;
+
+  bool get isNotModified => statusCode == 304;
 }
 
 /// Cliente HTTP mínimo (dart:io) — sem bibliotecas extras.
@@ -36,7 +68,8 @@ class ApiClient {
     bool auth = false,
     bool device = true,
   }) {
-    return _request('POST', path, body: body, auth: auth, device: device);
+    return _request('POST', path, body: body, auth: auth, device: device)
+        .then((r) => r.body);
   }
 
   Future<Map<String, dynamic>> getJson(
@@ -44,8 +77,34 @@ class ApiClient {
     bool auth = true,
     bool device = true,
     Duration? timeout,
+    Map<String, String>? headers,
   }) {
-    return _request('GET', path, auth: auth, device: device, timeout: timeout);
+    return _request(
+      'GET',
+      path,
+      auth: auth,
+      device: device,
+      timeout: timeout,
+      headers: headers,
+    ).then((r) => r.body);
+  }
+
+  Future<ApiResponse> getRaw(
+    String path, {
+    bool auth = true,
+    bool device = true,
+    Duration? timeout,
+    Map<String, String>? headers,
+  }) {
+    return _request(
+      'GET',
+      path,
+      auth: auth,
+      device: device,
+      timeout: timeout,
+      headers: headers,
+      allowNotModified: true,
+    );
   }
 
   Future<Map<String, dynamic>> putJson(
@@ -54,7 +113,8 @@ class ApiClient {
     bool auth = true,
     bool device = true,
   }) {
-    return _request('PUT', path, body: body, auth: auth, device: device);
+    return _request('PUT', path, body: body, auth: auth, device: device)
+        .then((r) => r.body);
   }
 
   Future<Map<String, dynamic>> postMultipart(
@@ -154,13 +214,15 @@ class ApiClient {
     }
   }
 
-  Future<Map<String, dynamic>> _request(
+  Future<ApiResponse> _request(
     String method,
     String path, {
     Map<String, dynamic>? body,
     bool auth = false,
     bool device = true,
     Duration? timeout,
+    Map<String, String>? headers,
+    bool allowNotModified = false,
   }) async {
     final base = ApiConfig.apiBase;
     final uri = Uri.parse('$base$path');
@@ -199,12 +261,18 @@ class ApiClient {
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     }
 
+    headers?.forEach((k, v) {
+      if (v.trim().isEmpty) return;
+      req.headers.set(k, v);
+    });
+
     if (body != null) {
       req.add(utf8.encode(jsonEncode(body)));
     }
 
     try {
       final res = await req.close().timeout(timeout ?? const Duration(seconds: 20));
+      final etag = res.headers.value('etag')?.replaceAll('"', '');
       final raw = await res.transform(utf8.decoder).join();
       Map<String, dynamic> json = {};
       if (raw.isNotEmpty) {
@@ -214,8 +282,12 @@ class ApiClient {
         }
       }
 
+      if (allowNotModified && res.statusCode == 304) {
+        return ApiResponse(statusCode: 304, body: const {}, etag: etag);
+      }
+
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        return json;
+        return ApiResponse(statusCode: res.statusCode, body: json, etag: etag);
       }
 
       final msg = _extractError(json) ?? 'Erro HTTP ${res.statusCode}';
