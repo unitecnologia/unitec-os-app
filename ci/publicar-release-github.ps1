@@ -38,10 +38,10 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Versao alinhada pubspec + app_version (updater sem falso positivo)
-- Reserva de pecas respeita bloqueio de estoque negativo do ERP
-- Historico OS (cliente/equipamento), Mapa, sync incremental e offline
-- Canal proprio deste repositorio
+- Tela inicial no padrao visual do App Vendas Internas
+- Cabecalho com empresa, usuario, tecnico, estoque e versao
+- Indicadores e atalhos adaptados ao App OS
+- Funcionalidades homologadas preservadas
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 
 Write-Host "==> Publicando release $tag"

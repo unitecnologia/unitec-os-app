@@ -840,6 +840,25 @@ descricao COLLATE NOCASE''';
     return (r.first['c'] as int?) ?? 0;
   }
 
+  Future<int> countProdutosLocal() async {
+    final r = await (await db).rawQuery('SELECT COUNT(*) AS c FROM produtos');
+    return (r.first['c'] as int?) ?? 0;
+  }
+
+  Future<int> countClientesLocal() async {
+    final r = await (await db).rawQuery('SELECT COUNT(*) AS c FROM clientes');
+    return (r.first['c'] as int?) ?? 0;
+  }
+
+  /// OS operacionais abertas para o técnico (não finalizadas/canceladas).
+  Future<int> countOsAbertasLocal() async {
+    final r = await (await db).rawQuery(
+      "SELECT COUNT(*) AS c FROM ordens WHERE UPPER(IFNULL(status,'')) NOT IN "
+      "('FINALIZADA', 'CANCELADA', 'EM FATURAMENTO')",
+    );
+    return (r.first['c'] as int?) ?? 0;
+  }
+
   OrdemServico _fromRow(Map<String, dynamic> row) {
     List<PecaOs> parseItens(dynamic raw) {
       if (raw is! String || raw.isEmpty) return [];

@@ -50,6 +50,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
   DateTime? _ultimaVerificacao;
   int _pending = 0;
   String? _lastError;
+  DateTime? _lastSyncAt;
 
   bool get syncing => _syncing;
   bool get online => _estado == ErpAlcance.online;
@@ -59,6 +60,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
   bool get podeTentarErp => _estado == ErpAlcance.online && !_semRede;
   int get pending => _pending;
   String? get lastError => _lastError;
+  DateTime? get lastSyncAt => _lastSyncAt;
 
   String get estadoLabel => switch (_estado) {
         ErpAlcance.online => 'ERP online',
@@ -207,6 +209,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       }
       final catalogoOk = await _pullCatalogo();
       await refreshPending();
+      _lastSyncAt = DateTime.now();
       _syncing = false;
       marcarErpAlcancavel();
       final base = _pending > 0

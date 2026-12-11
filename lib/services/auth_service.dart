@@ -192,15 +192,27 @@ class AuthService {
 
     AppSession.token = token;
     AppSession.empresaId = emp;
-    AppSession.usuario = (userMap['tecnico'] ?? userMap['name'] ?? usuario)
-        .toString()
-        .toUpperCase();
+    final nomeLogin = '${userMap['name'] ?? usuario}'.trim().toUpperCase();
+    final nomeTecnico =
+        '${userMap['tecnico'] ?? userMap['name'] ?? usuario}'.trim().toUpperCase();
+    AppSession.usuarioLogin = nomeLogin.isEmpty ? 'USUÁRIO' : nomeLogin;
+    AppSession.tecnico = nomeTecnico.isEmpty ? AppSession.usuarioLogin : nomeTecnico;
+    AppSession.usuario = AppSession.tecnico; // legado das telas homologadas
     AppSession.userId = userMap['id'] is int
         ? userMap['id'] as int
         : int.tryParse('${userMap['id'] ?? ''}');
     AppSession.vendedorId = userMap['vendedor_id'] is int
         ? userMap['vendedor_id'] as int
         : int.tryParse('${userMap['vendedor_id'] ?? ''}');
+    final empNomeApi = '${userMap['empresa_nome'] ?? ''}'.trim();
+    if (empNomeApi.isNotEmpty) {
+      AppSession.empresaNome = empNomeApi.toUpperCase();
+    }
+    AppSession.estoqueId = userMap['estoque_id'] is int
+        ? userMap['estoque_id'] as int
+        : int.tryParse('${userMap['estoque_id'] ?? ''}');
+    final estNome = '${userMap['estoque_nome'] ?? ''}'.trim();
+    AppSession.estoqueNome = estNome.isEmpty ? null : estNome.toUpperCase();
     AppSession.bloquearEstoqueNegativo =
         userMap['bloquear_estoque_negativo'] == true ||
             userMap['bloquear_estoque_negativo'] == 1;

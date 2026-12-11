@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/app_version.dart';
 import 'package:unitec_os_app/screens/detalhe_os_screen.dart';
+import 'package:unitec_os_app/screens/home_screen.dart';
 import 'package:unitec_os_app/screens/login_screen.dart';
 import 'package:unitec_os_app/screens/minhas_os_screen.dart';
 import 'package:unitec_os_app/screens/nova_os_screen.dart';
@@ -82,7 +83,7 @@ class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final initial = AppSession.isLoggedIn && AppSession.manterConectado
-        ? MinhasOsScreen.route
+        ? HomeScreen.route
         : LoginScreen.route;
 
     return MaterialApp(
@@ -93,6 +94,7 @@ class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
       initialRoute: initial,
       routes: {
         LoginScreen.route: (_) => const LoginScreen(),
+        HomeScreen.route: (_) => const HomeScreen(),
         MinhasOsScreen.route: (_) => const MinhasOsScreen(),
         NovaOsScreen.route: (_) => const NovaOsScreen(),
       },

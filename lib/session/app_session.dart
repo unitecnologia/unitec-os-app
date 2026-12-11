@@ -5,10 +5,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 class AppSession {
   static const _kToken = 'unitec_os_token';
   static const _kUsuario = 'unitec_os_usuario';
+  static const _kUsuarioLogin = 'unitec_os_usuario_login';
+  static const _kTecnico = 'unitec_os_tecnico';
   static const _kUserId = 'unitec_os_user_id';
   static const _kVendedorId = 'unitec_os_vendedor_id';
   static const _kEmpresaId = 'unitec_os_empresa_id';
   static const _kEmpresaNome = 'unitec_os_empresa_nome';
+  static const _kEstoqueId = 'unitec_os_estoque_id';
+  static const _kEstoqueNome = 'unitec_os_estoque_nome';
   static const _kManter = 'unitec_os_manter_conectado';
   static const _kBloquearEstoqueNegativo = 'unitec_os_bloquear_estoque_negativo';
 
@@ -16,13 +20,20 @@ class AppSession {
     aOptions: AndroidOptions(),
   );
 
+  /// Nome de exibição legado (técnico) — mantido para telas já homologadas.
   static String usuario = 'USUÁRIO';
+  /// Login / usuário do ERP.
+  static String usuarioLogin = 'USUÁRIO';
+  /// Técnico/vendedor vinculado.
+  static String tecnico = 'USUÁRIO';
   static bool manterConectado = false;
   static String? token;
   static int? userId;
   static int? vendedorId;
   static int? empresaId;
   static String? empresaNome;
+  static int? estoqueId;
+  static String? estoqueNome;
   /// Parâmetro da empresa (ERP). Baixa só no faturamento; app só alerta.
   static bool bloquearEstoqueNegativo = false;
 
@@ -46,10 +57,14 @@ class AppSession {
     }
 
     usuario = prefs.getString(_kUsuario) ?? 'USUÁRIO';
+    usuarioLogin = prefs.getString(_kUsuarioLogin) ?? usuario;
+    tecnico = prefs.getString(_kTecnico) ?? usuario;
     userId = prefs.getInt(_kUserId);
     vendedorId = prefs.getInt(_kVendedorId);
     empresaId = prefs.getInt(_kEmpresaId);
     empresaNome = prefs.getString(_kEmpresaNome);
+    estoqueId = prefs.getInt(_kEstoqueId);
+    estoqueNome = prefs.getString(_kEstoqueNome);
     manterConectado = prefs.getBool(_kManter) ?? false;
     bloquearEstoqueNegativo = prefs.getBool(_kBloquearEstoqueNegativo) ?? false;
   }
@@ -63,6 +78,8 @@ class AppSession {
     await _secure.write(key: _kToken, value: token!);
     await prefs.remove(_kToken); // nunca deixar token em prefs
     await prefs.setString(_kUsuario, usuario);
+    await prefs.setString(_kUsuarioLogin, usuarioLogin);
+    await prefs.setString(_kTecnico, tecnico);
     await prefs.setBool(_kManter, manterConectado);
     await prefs.setBool(_kBloquearEstoqueNegativo, bloquearEstoqueNegativo);
     if (userId != null) {
@@ -85,6 +102,16 @@ class AppSession {
     } else {
       await prefs.remove(_kEmpresaNome);
     }
+    if (estoqueId != null) {
+      await prefs.setInt(_kEstoqueId, estoqueId!);
+    } else {
+      await prefs.remove(_kEstoqueId);
+    }
+    if (estoqueNome != null) {
+      await prefs.setString(_kEstoqueNome, estoqueNome!);
+    } else {
+      await prefs.remove(_kEstoqueNome);
+    }
   }
 
   static Future<void> clearPersisted() async {
@@ -92,16 +119,22 @@ class AppSession {
     await _secure.delete(key: _kToken);
     await prefs.remove(_kToken);
     await prefs.remove(_kUsuario);
+    await prefs.remove(_kUsuarioLogin);
+    await prefs.remove(_kTecnico);
     await prefs.remove(_kUserId);
     await prefs.remove(_kVendedorId);
     await prefs.remove(_kEmpresaId);
     await prefs.remove(_kEmpresaNome);
+    await prefs.remove(_kEstoqueId);
+    await prefs.remove(_kEstoqueNome);
     await prefs.remove(_kManter);
     await prefs.remove(_kBloquearEstoqueNegativo);
   }
 
   static Future<void> clear() async {
     usuario = 'USUÁRIO';
+    usuarioLogin = 'USUÁRIO';
+    tecnico = 'USUÁRIO';
     manterConectado = false;
     bloquearEstoqueNegativo = false;
     token = null;
@@ -109,6 +142,8 @@ class AppSession {
     vendedorId = null;
     empresaId = null;
     empresaNome = null;
+    estoqueId = null;
+    estoqueNome = null;
     await clearPersisted();
   }
 }

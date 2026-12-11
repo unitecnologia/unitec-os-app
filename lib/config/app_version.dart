@@ -6,10 +6,10 @@ import 'package:package_info_plus/package_info_plus.dart';
 /// `ci/build_release_apk.ps1` **exige** essa sincronia e falha se divergir.
 /// `kAppVersion` / `kAppBuild` alimentam a checagem de atualização (GitHub Release).
 const String kAppName = 'Unitec OS';
-const String kAppVersion = '1.0.7';
-const int kAppBuild = 13;
+const String kAppVersion = '1.0.8';
+const int kAppBuild = 14;
 
-/// Texto pronto para exibição (ex.: "v1.0.7 (13)").
+/// Texto pronto para exibição (ex.: "v1.0.8 (14)").
 const String kAppVersionLabel = 'v$kAppVersion ($kAppBuild)';
 
 /// Versão do app (pubspec / PackageInfo / build do Codemagic).
@@ -19,10 +19,10 @@ class AppVersion {
   static String name = kAppVersion;
   static String build = '$kAppBuild';
 
-  /// Ex.: `1.0.7 (13)`
+  /// Ex.: `1.0.8 (14)`
   static String get label => '$name ($build)';
 
-  /// Ex.: `1.0.7+13` — envio ao ERP / registro de aparelho.
+  /// Ex.: `1.0.8+14` — envio ao ERP / registro de aparelho.
   static String get full => '$name+$build';
 
   static Future<void> load() async {
