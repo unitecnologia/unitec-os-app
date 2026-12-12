@@ -1,8 +1,6 @@
 import 'dart:convert';
-import 'dart:io';
 
-import 'package:sqflite/sqflite.dart';
-import 'package:unitec_os_app/config/device_identity.dart';
+import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/data/local/app_database.dart';
 import 'package:unitec_os_app/models/cliente_resumo.dart';
 import 'package:unitec_os_app/models/ordem_servico.dart';
@@ -179,10 +177,6 @@ class OsService {
   }
 
   Future<bool> catalogoDisponivel() => _db.catalogoSincronizado();
-
-  Future<List<ProdutoResumo>> buscarServicos(String termo) {
-    return buscarProdutos(termo, tipo: 'servico');
-  }
 
   /// Histórico de OS do técnico (scoped no ERP) + cache local offline.
   Future<List<OrdemServico>> buscarHistorico({
@@ -374,6 +368,8 @@ class OsService {
       'chassi': chassi.trim(),
       'descricao2': descricao2.trim(),
       'problema': problema.trim(),
+      // Data real de abertura no aparelho (preservada quando a OS é criada offline).
+      'data_criacao': agora.toIso8601String(),
       },
     );
 
@@ -404,6 +400,7 @@ class OsService {
         serverId: vinculo.serverId,
         numeroOficial: vinculo.numeroOficial,
         fallback: os,
+        versao: AppDatabase.versaoDoJson(dataMap),
       );
       final saved = await _db.getByKey('l:$localUuid') ?? os;
       return (
@@ -413,6 +410,9 @@ class OsService {
       );
     } on ApiException catch (e) {
       if (e.statusCode == 401) rethrow;
+      // Recusa definitiva do ERP (dados inválidos etc.): mostra o motivo ao usuário em vez
+      // de guardar offline uma OS que o ERP nunca vai aceitar.
+      if (e.isErroPermanenteDeItem) rethrow;
     } catch (_) {}
 
     final short = localUuid.substring(0, 8).toUpperCase();
@@ -600,64 +600,31 @@ class OsService {
     await SyncService.instance.refreshPending();
   }
 
-  Future<void> enviarFotoOs({
-    required int osId,
-    required File arquivo,
-  }) async {
-    if (!SyncService.instance.podeTentarErp) {
-      throw ApiException('Sem conexão com o ERP.');
-    }
-    final bytes = await arquivo.readAsBytes();
-    final nome = arquivo.uri.pathSegments.isNotEmpty
-        ? arquivo.uri.pathSegments.last
-        : 'foto.jpg';
-    await _client.postMultipart(
-      '/ordens/$osId/fotos',
-      fieldName: 'foto',
-      bytes: bytes,
-      filename: nome,
-      contentType: 'image/jpeg',
-    );
-  }
-
-  Future<void> enviarAssinaturaOs({
-    required int osId,
-    required List<int> pngBytes,
-  }) async {
-    if (!SyncService.instance.podeTentarErp) {
-      throw ApiException('Sem conexão com o ERP.');
-    }
-    await _client.postMultipart(
-      '/ordens/$osId/assinatura',
-      fieldName: 'assinatura',
-      bytes: pngBytes,
-      filename: 'assinatura.png',
-      contentType: 'image/png',
-    );
-  }
-
   Future<void> _replaceCreatePayload(
     OrdemServico os,
     Map<String, dynamic> body,
   ) async {
     final database = await _db.db;
-    await database.delete(
-      'sync_queue',
-      where: 'local_uuid = ? AND tipo = ?',
-      whereArgs: [os.localUuid, 'create'],
-    );
     final payload = {
       ...os.toJson(),
       ...body,
       'app_local_uuid': os.localUuid,
       'device_uuid': body['device_uuid'],
     };
-    await database.insert('sync_queue', {
-      'tipo': 'create',
-      'local_uuid': os.localUuid,
-      'payload_json': jsonEncode(payload),
-      'created_at': DateTime.now().toIso8601String(),
-      'attempts': 0,
+    // Troca atômica: nunca fica sem o item `create` (OS offline perdida) nem com dois.
+    await database.transaction((txn) async {
+      await txn.delete(
+        'sync_queue',
+        where: 'local_uuid = ? AND tipo = ?',
+        whereArgs: [os.localUuid, 'create'],
+      );
+      await txn.insert('sync_queue', {
+        'tipo': 'create',
+        'local_uuid': os.localUuid,
+        'payload_json': jsonEncode(payload),
+        'created_at': DateTime.now().toIso8601String(),
+        'attempts': 0,
+      });
     });
   }
 
@@ -679,6 +646,7 @@ class OsService {
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
           .where((e) => '${e['url'] ?? ''}'.trim().isNotEmpty)
+          .map((e) => e..['url'] = ApiConfig.resolverUrlMidia('${e['url']}'))
           .toList();
     } on ApiException {
       return [];
@@ -750,22 +718,37 @@ class OsService {
       next = next.copyWith(tecnico: AppSession.usuario);
     }
 
-    final gravado = await _persistirAtendimentoLocal(
+    final gravado = await _db.gravarAtendimento(
       next,
       iniciar: iniciar,
       finalizar: finalizar,
     );
     next = gravado.os;
+    await SyncService.instance.refreshPending();
 
     if (next.id == null || !SyncService.instance.podeTentarErp) {
       return next;
+    }
+    final localUuid = next.localUuid!;
+
+    // Pendência recusada pelo ERP (conflito, validação…): mostra o motivo ao usuário.
+    Future<void> avisarSeRecusada() async {
+      final erro = await _db.erroDaOs(localUuid);
+      if (erro != null) {
+        throw ApiException(
+          erro.motivo,
+          statusCode: erro.code == 'os_conflito' ? 409 : 422,
+          code: erro.code,
+        );
+      }
     }
 
     // Finalizar sempre passa pela fila (update → mídias → finalizar), online ou offline.
     if (gravado.finalizar) {
       try {
-        final apos = await SyncService.instance.encaminharParaFaturamento(next.localUuid!);
+        final apos = await SyncService.instance.encaminharParaFaturamento(localUuid);
         SyncService.instance.marcarErpAlcancavel();
+        await avisarSeRecusada();
         return apos ?? next;
       } on ApiException catch (e) {
         if (e.isAuth || e.isOsBloqueada) rethrow;
@@ -778,25 +761,57 @@ class OsService {
     }
 
     try {
+      // Não envia em paralelo com o ciclo de sync (a mesma OS duas vezes gera conflito falso).
+      await SyncService.instance.aguardarSyncEmCurso();
+      final aposSync = await _db.itemDaFila(gravado.queueId);
+      if (aposSync == null) {
+        // O ciclo de sync já enviou esta edição.
+        return (await _db.getByKey('l:$localUuid')) ?? next;
+      }
+      if ((aposSync['blocked'] as int? ?? 0) == 1) {
+        await avisarSeRecusada();
+      }
+
+      final base = await _db.versaoDe(next.id!);
       final json = await _client.putJson(
         '/ordens/${next.id}',
-        body: _corpoAtendimento(
-          next,
-          iniciar: gravado.iniciar,
-          finalizar: false,
-        ),
+        body: {
+          ..._corpoAtendimento(
+            next,
+            iniciar: gravado.iniciar,
+            finalizar: false,
+          ),
+          'base_updated_at': ?base,
+        },
       );
       final data = json['data'];
       if (data is Map) {
         final serverOs = OrdemServico.fromJson(Map<String, dynamic>.from(data));
-        await _db.markSynced(next.localUuid!, serverOs);
-        await _removerFilaUpdate(next.localUuid!);
+        final versao = AppDatabase.versaoDoJson(data);
+        // Se o técnico salvou de novo durante o envio, a linha local (mais nova) fica.
+        final atual = await _db.itemDaFila(gravado.queueId);
+        final aindaIgual = atual != null && '${atual['payload_json']}' == gravado.payload;
         SyncService.instance.marcarErpAlcancavel();
+        if (!aindaIgual) {
+          await _db.salvarVersao(serverOs.id, versao);
+          await SyncService.instance.refreshPending();
+          return (await _db.getByKey('l:$localUuid')) ?? next;
+        }
+        await _db.markSynced(localUuid, serverOs, versao: versao);
+        await _db.removerItemSeIgual(gravado.queueId, gravado.payload);
+        await _db.reconciliarPendingSync(localUuid);
         await SyncService.instance.refreshPending();
         return (await _db.getByKey('s:${serverOs.id}')) ??
-            serverOs.copyWith(localUuid: next.localUuid, pendingSync: false, dirty: false);
+            serverOs.copyWith(localUuid: localUuid, pendingSync: false, dirty: false);
       }
     } on ApiException catch (e) {
+      if (e.isConflitoOs) {
+        // O ciclo de sync reavalia (inclui o caso "o ERP já gravou e a resposta se perdeu")
+        // e, se for conflito de verdade, guarda a pendência com o motivo.
+        await SyncService.instance.sincronizar(forcePull: false);
+        await avisarSeRecusada();
+        return (await _db.getByKey('l:$localUuid')) ?? next;
+      }
       if (e.isAuth || e.isOsBloqueada) rethrow;
       if (e.isOffline) SyncService.instance.marcarErpInalcancavel();
       if (!e.isOffline) rethrow;
@@ -827,124 +842,5 @@ class OsService {
       if (iniciar) 'iniciar_atendimento': true,
       if (finalizar) 'finalizar': true,
     };
-  }
-
-  Future<({OrdemServico os, bool iniciar, bool finalizar})> _persistirAtendimentoLocal(
-    OrdemServico os, {
-    required bool iniciar,
-    required bool finalizar,
-  }) async {
-    var localUuid = os.localUuid;
-    if ((localUuid == null || localUuid.isEmpty) && os.id != null) {
-      localUuid = (await _db.getByKey('s:${os.id}'))?.localUuid;
-    }
-    localUuid ??= _db.newLocalUuid();
-
-    final database = await _db.db;
-    final existentes = await database.query(
-      'ordens',
-      columns: ['numero_offline', 'numero'],
-      where: 'local_uuid = ?',
-      whereArgs: [localUuid],
-      limit: 1,
-    );
-    final offlineExistente = existentes.isEmpty
-        ? null
-        : '${existentes.first['numero_offline'] ?? ''}'.trim();
-    final numeroAtual = existentes.isEmpty
-        ? os.numero
-        : '${existentes.first['numero'] ?? os.numero}';
-    final numeroOffline = () {
-      final doModelo = (os.numeroOffline ?? '').trim();
-      if (doModelo.isNotEmpty) return doModelo;
-      if (offlineExistente != null && offlineExistente.isNotEmpty) {
-        return offlineExistente;
-      }
-      if (numeroAtual.startsWith('OFF-')) return numeroAtual;
-      return null;
-    }();
-
-    final next = os.copyWith(
-      localUuid: localUuid,
-      numeroOffline: numeroOffline,
-      dirty: true,
-      pendingSync: true,
-    );
-
-    await database.insert(
-      'ordens',
-      {
-        'local_uuid': localUuid,
-        'server_id': next.id,
-        'numero': next.numero,
-        'numero_offline': numeroOffline,
-        'cliente': next.cliente,
-        'telefone': next.telefone,
-        'endereco': next.endereco,
-        'equipamento': next.equipamento,
-        'modelo': next.modelo,
-        'ano': next.ano,
-        'numero_serie': next.numeroSerie,
-        'placa': next.placa,
-        'km': next.km,
-        'cor': next.cor,
-        'chassi': next.chassi,
-        'descricao2': next.descricao2,
-        'problema': next.problema,
-        'status': next.status,
-        'data_hora': next.dataHora,
-        'tecnico': next.tecnico,
-        'servico_realizado': next.servicoRealizado,
-        'observacoes': next.observacao,
-        'pecas_json': jsonEncode(next.pecas.map((e) => e.toJson()).toList()),
-        'servicos_json': jsonEncode(next.servicos.map((e) => e.toJson()).toList()),
-        'hora_inicio': next.horaInicio,
-        'dirty': 1,
-        'pending_sync': 1,
-        'updated_at': DateTime.now().toIso8601String(),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-
-    var iniciarFila = iniciar;
-    var finalizarFila = finalizar;
-    final anteriores = await database.query(
-      'sync_queue',
-      where: 'local_uuid = ? AND tipo = ?',
-      whereArgs: [localUuid, 'update'],
-    );
-    for (final row in anteriores) {
-      final raw = jsonDecode('${row['payload_json']}');
-      if (raw is! Map) continue;
-      if (raw['iniciar_atendimento'] == true) iniciarFila = true;
-      if (raw['finalizar'] == true) finalizarFila = true;
-    }
-    await database.delete(
-      'sync_queue',
-      where: 'local_uuid = ? AND tipo = ?',
-      whereArgs: [localUuid, 'update'],
-    );
-
-    final payload = next.toJson()
-      ..['iniciar_atendimento'] = iniciarFila
-      ..['finalizar'] = finalizarFila;
-    await database.insert('sync_queue', {
-      'tipo': 'update',
-      'local_uuid': localUuid,
-      'payload_json': jsonEncode(payload),
-      'created_at': DateTime.now().toIso8601String(),
-      'attempts': 0,
-    });
-
-    await SyncService.instance.refreshPending();
-    return (os: next, iniciar: iniciarFila, finalizar: finalizarFila);
-  }
-
-  Future<void> _removerFilaUpdate(String localUuid) async {
-    await (await _db.db).delete(
-      'sync_queue',
-      where: 'local_uuid = ? AND tipo = ?',
-      whereArgs: [localUuid, 'update'],
-    );
   }
 }

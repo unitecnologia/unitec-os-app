@@ -49,6 +49,32 @@ class ApiConfig {
 
   static bool get urlEhTunel => ErpUrl.ehNuvemUrl(erpBaseUrl);
 
+  /// URL de mídia (foto/assinatura) acessível pelo mesmo endereço que o app usa para o ERP
+  /// (rede local ou túnel). O ERP devolve caminho relativo; URLs absolutas de `/storage/`
+  /// com o host interno do servidor (127.0.0.1, APP_URL) são reescritas para o endereço em uso.
+  static String resolverUrlMidia(String raw) {
+    final r = raw.trim();
+    if (r.isEmpty) return r;
+    final base = Uri.tryParse(erpBaseUrl.replaceAll(RegExp(r'/+$'), ''));
+    final u = Uri.tryParse(r);
+    if (base == null || base.host.isEmpty || u == null) return r;
+
+    String? caminho;
+    if (!u.hasScheme && !r.startsWith('//')) {
+      caminho = r.startsWith('/') ? r : '/$r';
+    } else if (u.path.startsWith('/storage/')) {
+      caminho = u.hasQuery ? '${u.path}?${u.query}' : u.path;
+    }
+    if (caminho == null) return r;
+
+    final origem = Uri(
+      scheme: base.scheme,
+      host: base.host,
+      port: base.hasPort ? base.port : null,
+    ).toString();
+    return '$origem$caminho';
+  }
+
   static Future<void> loadSavedUrl() async {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getString(_prefsUrlKey);

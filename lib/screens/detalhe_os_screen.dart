@@ -1,12 +1,13 @@
-﻿import 'dart:async';
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:unitec_os_app/data/local/app_database.dart';
 import 'package:unitec_os_app/models/ordem_servico.dart';
 import 'package:unitec_os_app/models/os_totais.dart';
 import 'package:unitec_os_app/models/peca_os.dart';
@@ -81,16 +82,201 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   /// Equipamento/Veículo começa recolhido (padrão Nova OS).
   bool _equipamentoAberto = false;
 
+  /// Retrato do formulário na última carga/gravação — base para detectar edição não salva.
+  String? _formBase;
+  /// Pendência desta OS recusada pelo ERP (guardada em quarentena com o motivo).
+  ({int id, String tipo, String motivo, String? code})? _erroSync;
+  bool _resolvendoErro = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _placaFocus.addListener(_onPlacaFocusChanged);
+    SyncService.instance.addListener(_onSyncMudou);
     _carregar();
+  }
+
+  String _snapshotForm() => jsonEncode([
+        _observacoes.text.trim(),
+        _equipamento.text.trim(),
+        _modelo.text.trim(),
+        _ano.text.trim(),
+        _numeroSerie.text.trim(),
+        _placa.text.trim(),
+        _km.text.trim(),
+        _cor.text.trim(),
+        _chassi.text.trim(),
+        _descricao2.text.trim(),
+        _problema.text.trim(),
+        _status,
+        _pecas.map((e) => e.toJson()).toList(),
+        _servicos.map((e) => e.toJson()).toList(),
+      ]);
+
+  void _marcarFormComoSalvo() => _formBase = _snapshotForm();
+
+  /// O relato do técnico é gravado sozinho (autosave); o restante só ao tocar em Salvar.
+  bool get _temAlteracoesNaoSalvas =>
+      _formBase != null && _snapshotForm() != _formBase;
+
+  void _onSyncMudou() {
+    if (!mounted) return;
+    unawaited(_carregarErroSync());
+  }
+
+  Future<void> _carregarErroSync() async {
+    final uuid = _os?.localUuid;
+    if (uuid == null || uuid.isEmpty) return;
+    final erro = await AppDatabase.instance.erroDaOs(uuid);
+    if (!mounted) return;
+    if (erro?.id != _erroSync?.id || erro?.motivo != _erroSync?.motivo) {
+      setState(() => _erroSync = erro);
+    }
+  }
+
+  /// Confirma a saída quando há edição não salva. `true` = pode sair agora.
+  Future<bool> _podeSair() async {
+    if (_salvando) return false;
+    await _persistirServicoPrestadoAgora();
+    if (!_temAlteracoesNaoSalvas || !mounted) return true;
+    final escolha = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Alterações não salvas'),
+        content: const Text(
+          'Você alterou dados desta OS e ainda não salvou. '
+          'Se sair agora, essas alterações serão perdidas.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'continuar'),
+            child: const Text('Continuar editando'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'descartar'),
+            child: const Text('Descartar'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, 'salvar'),
+            child: const Text('Salvar e sair'),
+          ),
+        ],
+      ),
+    );
+    if (escolha == 'descartar') return true;
+    if (escolha == 'salvar') {
+      // Em caso de sucesso `_salvar` já fecha a tela; se falhar, permanece aqui.
+      await _salvar();
+      return false;
+    }
+    return false;
+  }
+
+  Widget _avisoErroSync(({int id, String tipo, String motivo, String? code}) erro) {
+    final conflito = erro.code == 'os_conflito';
+    final sync = SyncService.instance;
+    final uuid = _os?.localUuid ?? '';
+    return Card(
+      color: const Color(0xFFFFF7ED),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: const BorderSide(color: Color(0xFFEA580C)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              conflito ? 'OS alterada no ERP' : 'Pendência não enviada',
+              style: const TextStyle(
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF9A3412),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(erro.motivo, style: const TextStyle(fontSize: 13)),
+            const SizedBox(height: 4),
+            const Text(
+              'Seus dados continuam guardados neste aparelho.',
+              style: TextStyle(fontSize: 12, color: Color(0xFF6B7280)),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                if (conflito) ...[
+                  OutlinedButton(
+                    onPressed: _resolvendoErro
+                        ? null
+                        : () => _resolverErroSync(
+                              () => sync.resolverConflito(uuid, manterMinhas: false),
+                              recarregar: true,
+                            ),
+                    child: const Text('Usar versão do ERP'),
+                  ),
+                  ElevatedButton(
+                    onPressed: _resolvendoErro
+                        ? null
+                        : () => _resolverErroSync(
+                              () => sync.resolverConflito(uuid, manterMinhas: true),
+                            ),
+                    child: const Text('Enviar as minhas'),
+                  ),
+                ] else ...[
+                  OutlinedButton(
+                    onPressed: _resolvendoErro
+                        ? null
+                        : () => _resolverErroSync(
+                              () => sync.descartarPendenciaDaOs(uuid),
+                              recarregar: true,
+                            ),
+                    child: const Text('Descartar pendência'),
+                  ),
+                  ElevatedButton(
+                    onPressed: _resolvendoErro
+                        ? null
+                        : () => _resolverErroSync(() => sync.tentarNovamenteOs(uuid)),
+                    child: const Text('Tentar novamente'),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _resolverErroSync(
+    Future<void> Function() acao, {
+    bool recarregar = false,
+  }) async {
+    if (_resolvendoErro) return;
+    setState(() => _resolvendoErro = true);
+    try {
+      await acao();
+      if (!mounted) return;
+      if (recarregar) {
+        await _carregar();
+      } else {
+        await _carregarErroSync();
+      }
+    } on ApiException catch (e) {
+      _toast(e.message);
+    } catch (_) {
+      _toast('Não foi possível concluir agora. Tente de novo.');
+    } finally {
+      if (mounted) setState(() => _resolvendoErro = false);
+    }
   }
 
   @override
   void dispose() {
+    SyncService.instance.removeListener(_onSyncMudou);
     WidgetsBinding.instance.removeObserver(this);
     _persistirServicoTimer?.cancel();
     _destaqueTimer?.cancel();
@@ -170,6 +356,8 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         _assinaturaPng = assinatura;
         _carregando = false;
       });
+      _marcarFormComoSalvo();
+      unawaited(_carregarErroSync());
       // ignore: discarded_futures
       _sincronizarMidiasPendentes();
       // ignore: discarded_futures
@@ -500,6 +688,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
           ..addAll(updated.pecas);
         _salvando = false;
       });
+      _marcarFormComoSalvo();
       if (updated.pendingSync) {
         _toast(finalizar
             ? 'Salvo no aparelho — fotos/assinatura e faturamento sincronizam em seguida.'
@@ -513,9 +702,12 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       if (!mounted) return;
       Navigator.of(context).pop();
     } on ApiException catch (e) {
+      // A edição já foi gravada no aparelho antes do envio: não conta como "não salva".
+      _marcarFormComoSalvo();
       if (e.isOsBloqueada) {
         await _recarregarAposBloqueio();
       }
+      unawaited(_carregarErroSync());
       _toast(e.message);
       if (mounted) setState(() => _salvando = false);
     } catch (_) {
@@ -552,6 +744,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
           ..clear()
           ..addAll(os.servicos);
       });
+      _marcarFormComoSalvo();
     } catch (_) {}
   }
 
@@ -680,9 +873,18 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     final qtdJa = _pecas
         .where((p) => p.produtoId == selecionado.id)
         .fold<double>(0, (s, p) => s + p.qtd);
+    // Disponível do catálogo já desconta o que ESTA OS reservou no ERP. Só vale como
+    // reservado o que já foi sincronizado (OS sem pendência de envio).
+    final osAtual = _os;
+    final qtdJaReservada = (osAtual == null || osAtual.pendingSync)
+        ? 0.0
+        : osAtual.pecas
+            .where((p) => p.produtoId == selecionado.id)
+            .fold<double>(0, (s, p) => s + p.qtd);
     final lancamento = await IncluirPecaSheet.abrir(
       context,
       produto: selecionado,
+      qtdJaReservadaNaOs: qtdJaReservada,
       qtdJaNaOs: qtdJa,
     );
     if (lancamento == null || !mounted) return;
@@ -772,9 +974,20 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   String _chaveArquivoAssinatura(String osKey) =>
       osKey.replaceAll(RegExp(r'[^\w\-]+'), '_');
 
+  /// Chaves `l:<uuid>` já são únicas no aparelho. Chaves do servidor (`s:<id>`) podem
+  /// repetir entre servidores/empresas/usuários, então ganham subpasta do escopo.
+  /// (O escopo que herdou os dados anteriores continua na pasta raiz de sempre.)
+  String _subpastaMidia(String osKey) =>
+      osKey.startsWith('l:') ? '' : AppDatabase.instance.subpastaEscopo;
+
   Future<File> _arquivoAssinatura(String osKey) async {
     final dir = await getApplicationDocumentsDirectory();
-    final pasta = Directory(p.join(dir.path, 'assinaturas'));
+    final sub = _subpastaMidia(osKey);
+    final pasta = Directory(
+      sub.isEmpty
+          ? p.join(dir.path, 'assinaturas')
+          : p.join(dir.path, 'assinaturas', sub),
+    );
     if (!await pasta.exists()) {
       await pasta.create(recursive: true);
     }
@@ -839,8 +1052,12 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
 
   Future<Directory> _pastaFotos(String osKey) async {
     final dir = await getApplicationDocumentsDirectory();
-    final pasta =
-        Directory(p.join(dir.path, 'fotos_os', _chavePastaFotos(osKey)));
+    final sub = _subpastaMidia(osKey);
+    final pasta = Directory(
+      sub.isEmpty
+          ? p.join(dir.path, 'fotos_os', _chavePastaFotos(osKey))
+          : p.join(dir.path, 'fotos_os', sub, _chavePastaFotos(osKey)),
+    );
     if (!await pasta.exists()) {
       await pasta.create(recursive: true);
     }
@@ -1026,7 +1243,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
             InteractiveViewer(
               child: AspectRatio(
                 aspectRatio: 3 / 4,
-                child: Image.file(foto, fit: BoxFit.contain),
+                child: Image.file(foto, fit: BoxFit.contain, cacheWidth: 1600),
               ),
             ),
             Positioned(
@@ -1054,7 +1271,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
             InteractiveViewer(
               child: AspectRatio(
                 aspectRatio: 3 / 4,
-                child: Image.network(url, fit: BoxFit.contain),
+                child: Image.network(url, fit: BoxFit.contain, cacheWidth: 1600),
               ),
             ),
             Positioned(
@@ -1157,7 +1374,16 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
         _status == 'Em faturamento' ||
         _status == 'Cancelada';
 
-    return Theme(
+    return PopScope(
+      // Sair sem salvar não pode perder o que o técnico digitou: pergunta antes.
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final sair = await _podeSair();
+        if (!mounted || !sair) return;
+        Navigator.of(context).pop();
+      },
+      child: Theme(
       data: Theme.of(context).copyWith(
         elevatedButtonTheme: ElevatedButtonThemeData(
           style: ElevatedButton.styleFrom(
@@ -1204,6 +1430,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
               child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (_erroSync != null) _avisoErroSync(_erroSync!),
                 Card(
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
@@ -1826,6 +2053,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                                     onTap: () => _verFotoRemota(url),
                                     child: Image.network(
                                       url,
+                                      cacheWidth: 300,
                                       fit: BoxFit.cover,
                                       errorBuilder: (_, error, stackTrace) =>
                                           const Center(
@@ -1856,6 +2084,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                                         onTap: () => _verFoto(foto),
                                         child: Image.file(
                                           foto,
+                                          cacheWidth: 300,
                                           fit: BoxFit.cover,
                                           errorBuilder: (_, error, stackTrace) =>
                                               const Center(
@@ -1973,6 +2202,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                           ),
                           child: Image.network(
                             _assinaturaRemotaUrl!,
+                            cacheWidth: 800,
                             fit: BoxFit.contain,
                             errorBuilder: (_, error, stackTrace) => const Center(
                               child: Icon(
@@ -2052,6 +2282,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
           ),
         ],
       ),
+    ),
     ),
     );
   }

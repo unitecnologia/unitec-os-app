@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -6,9 +7,11 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:printing/printing.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:unitec_os_app/documents/os_pdf_cache.dart';
 import 'package:unitec_os_app/models/ordem_servico.dart';
 import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
+import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
 
 /// Ações de PDF da OS (modelo oficial do ERP via API Unitec OS).
@@ -38,16 +41,9 @@ class OsDocumentActions {
     return n.isEmpty ? 'ORDEM DE SERVICO' : 'ORDEM DE SERVICO N.$n';
   }
 
-  static Future<File> _cacheFile(int serverId) async {
-    final dir = await getTemporaryDirectory();
-    final folder = Directory(p.join(dir.path, 'os_pdf'));
-    if (!await folder.exists()) {
-      await folder.create(recursive: true);
-    }
-    return File(p.join(folder.path, 'os_$serverId.pdf'));
-  }
-
-  /// Obtém bytes do PDF oficial. Usa cache local se offline.
+  /// Obtém bytes do PDF oficial. O cache só serve quando o ERP está inalcançável:
+  /// qualquer resposta do ERP (permissão negada, OS removida, sessão recusada) apaga o
+  /// PDF guardado dessa OS.
   static Future<Uint8List> _obterPdfBytes(OrdemServico os) async {
     final id = os.id;
     if (id == null || id <= 0) {
@@ -56,7 +52,12 @@ class OsDocumentActions {
       );
     }
 
-    final cache = await _cacheFile(id);
+    // Sem sessão ativa o cache não é entregue.
+    if (!AppSession.isLoggedIn) {
+      await OsPdfCache.remover(id);
+      throw ApiException('Sessão expirada. Faça login novamente.');
+    }
+
     final online = SyncService.instance.podeTentarErp;
 
     if (online) {
@@ -65,19 +66,26 @@ class OsDocumentActions {
           '/ordens/$id/pdf',
           timeout: const Duration(seconds: 90),
         );
-        await cache.writeAsBytes(bytes, flush: true);
+        try {
+          await OsPdfCache.gravar(id, bytes);
+          unawaited(OsPdfCache.podar());
+        } catch (_) {}
         return bytes;
-      } on ApiException {
-        if (await cache.exists() && await cache.length() > 0) {
-          return cache.readAsBytes();
+      } on ApiException catch (e) {
+        if (e.isOffline || e.isTransitorio) {
+          // ERP/rede indisponível: o PDF em cache continua sendo a melhor resposta.
+          final guardado = await OsPdfCache.ler(id);
+          if (guardado != null) return Uint8List.fromList(guardado);
+        } else {
+          // O ERP respondeu recusando/removendo: o PDF guardado deixa de valer.
+          await OsPdfCache.remover(id);
         }
         rethrow;
       }
     }
 
-    if (await cache.exists() && await cache.length() > 0) {
-      return cache.readAsBytes();
-    }
+    final guardado = await OsPdfCache.ler(id);
+    if (guardado != null) return Uint8List.fromList(guardado);
     throw ApiException(
       'Sem conexão com o ERP e sem PDF em cache. Conecte-se para gerar.',
     );

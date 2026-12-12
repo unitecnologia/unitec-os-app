@@ -38,11 +38,11 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Login: area rolavel com teclado aberto (Entrar / Entrar offline nunca encobertos)
-- Login: Atualizar ao lado da engrenagem; atalho de Log de diagnostico removido
-- Home: botao Configuracoes removido (Sair ao lado de Sincronizar)
-- Atendimento da OS: validacao do Enviar faturamento com aviso na secao, rolagem automatica ate a primeira pendencia e destaque temporario (aviso some ao corrigir)
-- Consulta de veiculo pela placa, foto do produto ampliada, menu de documentos da OS e auth offline/sync homologados preservados
+- Seguranca: sessao do aparelho com validade deslizante, limite de tentativas de senha e lista de usuarios somente autenticada
+- OS: validacao de itens e vinculo de cliente no ERP, numeracao sem duplicidade, sincronizacao offline com quarentena de itens com erro
+- Catalogo: sincronizacao paginada e ETag por empresa/usuario/deposito; JSON grande processado fora da interface
+- Desempenho: miniaturas decodificadas no tamanho exibido, cache de fotos limitado a 60 MB e consultas da API em lote
+- Login, Manter conectado, Sair, acesso offline e layouts homologados na 1.0.20 preservados
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 
 Write-Host "==> Publicando release $tag"

@@ -1,12 +1,15 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart';
 import 'package:unitec_os_app/auth/auth_diag.dart';
 import 'package:unitec_os_app/auth/credential_store.dart';
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/erp_url.dart';
 import 'package:unitec_os_app/config/app_version.dart';
 import 'package:unitec_os_app/data/local/app_database.dart';
+import 'package:unitec_os_app/documents/os_pdf_cache.dart';
 import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 
@@ -48,7 +51,20 @@ class AuthService {
 
   final ApiClient _client;
 
-  Future<bool> ping() async {
+  /// Disparado quando o ERP (ou a troca de servidor) encerra a sessão local ativa.
+  /// A UI usa para levar o usuário à tela de login.
+  static final ValueNotifier<int> sessaoRecusada = ValueNotifier<int>(0);
+
+  /// Liga a recusa de sessão detectada em QUALQUER chamada autenticada ao tratamento central.
+  static void registrarTratamentoDeRecusa() {
+    ApiClient.onSessaoRecusada = (e) {
+      unawaited(AuthService().tratarRecusaDaSessao(e));
+    };
+  }
+
+  /// [conferirServidor]: confronta o servidor que respondeu com o que emitiu a sessão
+  /// (usar só no ping do ERP configurado, nunca ao testar endereços candidatos).
+  Future<bool> ping({bool conferirServidor = false}) async {
     try {
       final json = await _client.getJson(
         '/ping',
@@ -56,6 +72,9 @@ class AuthService {
         device: false,
         timeout: const Duration(seconds: 4),
       );
+      if (conferirServidor) {
+        await _conferirServidor(json['server_uid']?.toString());
+      }
       return json['ok'] == true || json.isNotEmpty;
     } on ApiException catch (e) {
       // 401/403 são resposta do ERP, não queda de túnel.
@@ -63,6 +82,33 @@ class AuthService {
     } catch (_) {
       return false;
     }
+  }
+
+  /// Garante que a sessão só seja usada no ERP que a emitiu.
+  /// - Sessão antiga sem identificação do servidor: adota o servidor que respondeu.
+  /// - Servidor diferente: encerra a sessão local (dados e OS pendentes ficam guardados
+  ///   no escopo do servidor anterior; o token nunca é enviado a outro ERP).
+  Future<void> _conferirServidor(String? uid) async {
+    final atual = uid?.trim() ?? '';
+    if (atual.isEmpty) return;
+    final emitente = AppSession.serverUid?.trim() ?? '';
+    if (emitente.isEmpty) {
+      if (AppSession.userId != null && AppSession.empresaId != null) {
+        AppSession.serverUid = atual;
+        try {
+          await AppSession.persist();
+          await AppSession.aplicarEscopoDados();
+        } catch (_) {}
+      }
+      return;
+    }
+    if (emitente == atual) return;
+    if (!AppSession.isLoggedIn && !AppSession.offlineReady) return;
+    AuthDiag.log('servidor.divergente', {
+      'sessaoAtiva': AppSession.isLoggedIn,
+      'baseLocalIntacta': true,
+    });
+    await _encerrarSessaoRecusada(motivo: 'servidor_diferente');
   }
 
   /// Testa o endereço informado. Túnel Cloudflare / unierp.uk não cai para 10.0.2.2/127.0.0.1.
@@ -107,11 +153,7 @@ class AuthService {
       auth: false,
       device: false,
     );
-    final status = DeviceStatus(
-      status: '${json['status'] ?? 'desconhecido'}',
-      approved: json['approved'] == true,
-      pairingCode: json['pairing_code']?.toString(),
-    );
+    final status = _statusDoJson(json);
     await _persistirStatusAparelho(status);
     return status;
   }
@@ -122,13 +164,31 @@ class AuthService {
       auth: false,
       device: false,
     );
-    final status = DeviceStatus(
-      status: '${json['status'] ?? 'desconhecido'}',
-      approved: json['approved'] == true,
+    final status = _statusDoJson(json);
+    // "desconhecido" = o ERP não tem registro deste aparelho. Não rebaixa a autorização
+    // local por aqui: quem decide é o registro (registerDevice) ou um bloqueio explícito.
+    if (status.status != 'desconhecido') {
+      await _persistirStatusAparelho(status);
+    }
+    return status;
+  }
+
+  /// Só aceita resposta no formato do ERP. JSON incompleto (proxy, túnel, página de erro
+  /// com 200) é "resposta inválida" — nunca vira `approved = false`.
+  DeviceStatus _statusDoJson(Map<String, dynamic> json) {
+    final approved = json['approved'];
+    final status = json['status'];
+    if (approved is! bool || status is! String || status.trim().isEmpty) {
+      throw ApiException(
+        'Resposta inesperada do servidor ao consultar o aparelho.',
+        code: ApiException.codeRespostaInvalida,
+      );
+    }
+    return DeviceStatus(
+      status: status.trim(),
+      approved: approved,
       pairingCode: json['pairing_code']?.toString(),
     );
-    await _persistirStatusAparelho(status);
-    return status;
   }
 
   Future<void> _persistirStatusAparelho(DeviceStatus status) async {
@@ -143,7 +203,19 @@ class AuthService {
   Future<DeviceStatus?> revalidarAparelho() async {
     await DeviceIdentity.ensureReady();
     try {
-      return await deviceStatus();
+      var status = await deviceStatus();
+      if (!status.approved && status.status == 'desconhecido') {
+        // ERP sem registro do aparelho: refaz o cadastro (pendente ou, no DEV local,
+        // aprovado) antes de concluir que o acesso foi perdido.
+        status = await registerDevice();
+      }
+      if (!status.approved &&
+          (AppSession.isLoggedIn || AppSession.offlineReady)) {
+        // ERP respondeu que o aparelho não está mais autorizado: credenciais locais
+        // (token, verificador offline) deixam de valer. Base e OS pendentes ficam.
+        await _encerrarSessaoRecusada(motivo: 'aparelho_${status.status}');
+      }
+      return status;
     } on ApiException catch (e) {
       if (e.isDeviceBlocked) {
         await DeviceIdentity.setApproved(false);
@@ -171,6 +243,7 @@ class AuthService {
       await DeviceIdentity.setApproved(false);
     }
     await CredentialStore.clearAuthSecrets();
+    unawaited(OsPdfCache.limparTudo());
     AppSession.offlineReady = false;
     AppSession.manterConectado = false;
     AppSession.token = null;
@@ -182,6 +255,73 @@ class AuthService {
       'baseLocalIntacta': true,
     });
     return true;
+  }
+
+  /// Revoga as credenciais locais (token ativo, token em cache e verificador offline)
+  /// e encerra a sessão. NÃO apaga SQLite nem OS pendentes (ficam no escopo do dono).
+  Future<void> _encerrarSessaoRecusada({required String motivo}) async {
+    final tinhaSessao = AppSession.isLoggedIn;
+    await CredentialStore.clearAuthSecrets();
+    unawaited(OsPdfCache.limparTudo());
+    AppSession.offlineReady = false;
+    AppSession.manterConectado = false;
+    AppSession.token = null;
+    try {
+      await AppSession.persist();
+    } catch (_) {}
+    AuthDiag.log('sessao.recusada_erp', {
+      'motivo': motivo,
+      'credenciaisOfflineApagadas': true,
+      'baseLocalIntacta': true,
+    });
+    if (tinhaSessao) sessaoRecusada.value++;
+  }
+
+  /// Trata resposta do ERP que recusa a sessão em uma chamada autenticada
+  /// (401 do servidor, usuário bloqueado/sem permissão, token de outro aparelho).
+  /// Retorna true quando a sessão local foi revogada. Falha de rede nunca revoga.
+  Future<bool> tratarRecusaDaSessao(Object e) async {
+    if (e is! ApiException || !e.isSessaoRecusada) return false;
+    // Várias chamadas em paralelo podem receber a mesma recusa: trata uma vez.
+    if (_revogando || (!AppSession.isLoggedIn && !AppSession.offlineReady)) {
+      return false;
+    }
+    _revogando = true;
+    try {
+      if (e.isDeviceBlocked) {
+        final tinhaSessao = AppSession.isLoggedIn;
+        final ok = await syncDeviceApprovalFromError(e);
+        if (ok && tinhaSessao) sessaoRecusada.value++;
+        return ok;
+      }
+      await _encerrarSessaoRecusada(motivo: e.code ?? 'http_${e.statusCode}');
+      return true;
+    } finally {
+      _revogando = false;
+    }
+  }
+
+  static bool _revogando = false;
+
+  /// Confirma no ERP que o usuário/token desta sessão continuam válidos
+  /// (usuário ativo, permissão, vínculo token↔aparelho). Também renova a validade do token.
+  Future<void> revalidarSessao() async {
+    if (!AppSession.isLoggedIn) return;
+    try {
+      final json = await _client.getJson('/auth/me', auth: true);
+      final uid = json['server_uid']?.toString();
+      if (uid != null && uid.trim().isNotEmpty) {
+        await _conferirServidor(uid);
+      }
+      // ERP confirmou usuário ativo + token válido: renova a validade do acesso offline.
+      if (json['user'] is Map &&
+          AppSession.isLoggedIn &&
+          AppSession.offlineReady) {
+        await CredentialStore.marcarConfirmadoOnline();
+      }
+    } on ApiException catch (e) {
+      await tratarRecusaDaSessao(e);
+    } catch (_) {}
   }
 
   Future<List<EmpresaOption>> listarEmpresas() async {
@@ -306,9 +446,14 @@ class AuthService {
         });
         rethrow;
       }
-      // ERP indisponível: não invalida sessão — tenta offline.
+      // ERP indisponível (rede, túnel fora do ar, TLS, resposta que não é do ERP):
+      // não invalida sessão — tenta offline.
       if (e.isOffline) {
-        AuthDiag.log('login.fallback_offline', {'motivo': 'api_offline'});
+        AuthDiag.log('login.fallback_offline', {
+          'motivo': 'api_offline',
+          'code': e.code,
+          'http': e.statusCode,
+        });
         final ok = await _loginOffline(
           usuario: usuarioNorm,
           senha: senha,
@@ -329,6 +474,15 @@ class AuthService {
         'motivo': 'excecao',
         'tipo': e.runtimeType.toString(),
       });
+      // Só falha de comunicação cai no acesso offline. Erro interno do app (armazenamento,
+      // código) é informado como falha — não é "ERP indisponível".
+      final deComunicacao =
+          e is IOException || e is TimeoutException || e is FormatException;
+      if (!deComunicacao) {
+        throw ApiException(
+          'Não foi possível concluir o login neste aparelho. Tente novamente.',
+        );
+      }
       final ok = await _loginOffline(
         usuario: usuarioNorm,
         senha: senha,
@@ -352,8 +506,27 @@ class AuthService {
       AuthDiag.log('loginOffline.gate', {'falhou': 'cached_token_ausente'});
       return false;
     }
+
+    // Tentativas erradas seguidas: espera crescente (não permite adivinhar a senha local).
+    final espera = await CredentialStore.bloqueioOfflineRestante();
+    if (espera != null) {
+      AuthDiag.log('loginOffline.gate', {'falhou': 'bloqueio_tentativas'});
+      final min = (espera.inSeconds / 60).ceil().clamp(1, 60);
+      throw ApiException(
+        'Muitas tentativas de acesso offline. Aguarde $min min e tente novamente.',
+      );
+    }
+    // Acesso offline vale por tempo limitado sem confirmação do ERP.
+    if (await CredentialStore.acessoOfflineExpirado()) {
+      AuthDiag.log('loginOffline.gate', {'falhou': 'acesso_offline_expirado'});
+      throw ApiException(
+        'O acesso offline expirou. Conecte-se à internet para entrar novamente.',
+      );
+    }
+
     if (!await CredentialStore.verifySenha(senha)) {
       AuthDiag.log('loginOffline.gate', {'falhou': 'verificador_senha'});
+      await CredentialStore.registrarFalhaOffline();
       return false;
     }
 
@@ -384,11 +557,17 @@ class AuthService {
         'hintEqInformado': loginLocal == informado,
         'campoEqInformado': campo == informado,
       });
+      await CredentialStore.registrarFalhaOffline();
       return false;
     }
 
+    await CredentialStore.limparFalhasOffline();
+
     AppSession.token = cached;
     AppSession.empresaId = empresaId;
+    try {
+      await AppSession.aplicarEscopoDados();
+    } catch (_) {}
     if (informado.isNotEmpty && AppSession.loginCampo.isEmpty) {
       AppSession.loginCampo = informado;
     }
@@ -443,6 +622,9 @@ class AuthService {
         : int.tryParse('${userMap['id'] ?? ''}');
 
     // Perfil em memória (login digitado separado do nome de exibição).
+    final servidorUid = json['server_uid']?.toString().trim();
+    AppSession.serverUid =
+        (servidorUid == null || servidorUid.isEmpty) ? null : servidorUid;
     AppSession.token = token;
     AppSession.empresaId = emp;
     AppSession.loginCampo = usuario.trim().toUpperCase();
@@ -470,6 +652,16 @@ class AuthService {
     AppSession.bloquearEstoqueNegativo =
         userMap['bloquear_estoque_negativo'] == true ||
             userMap['bloquear_estoque_negativo'] == 1;
+
+    // Dados locais (OS, fila, catálogo) isolados por servidor + empresa + usuário.
+    try {
+      await AppSession.aplicarEscopoDados();
+    } catch (e) {
+      AuthDiag.log('loginOnline.escopo_falhou', {'tipo': e.runtimeType.toString()});
+      throw ApiException(
+        'Não foi possível preparar os dados locais deste usuário. Tente novamente.',
+      );
+    }
 
     // 1) Perfil + token ativo (padrão FV) — independente do cache offline.
     AppSession.offlineReady = false;
@@ -502,6 +694,10 @@ class AuthService {
 
     AppSession.offlineReady = manter;
     await AppSession.persist();
+    if (manter) {
+      // O ERP acabou de confirmar usuário+senha: renova a validade do acesso offline.
+      await CredentialStore.marcarConfirmadoOnline(forcar: true);
+    }
 
     AuthDiag.log('loginOnline.sessao_confirmada', {
       'empresaId': AppSession.empresaId,
@@ -558,9 +754,14 @@ class AuthService {
       'offlineReady': AppSession.offlineReady,
     });
 
+    // O token precisa ser capturado ANTES de limpar a sessão: a chamada ao ERP
+    // sai com Bearer; depois do clearSession ele já não existe mais.
+    final tokenAtivo = AppSession.token;
+
     // Local primeiro — Sair não pode travar em timeout de rede (padrão FV).
     if (!manter) {
       await CredentialStore.clearAuthSecrets();
+      unawaited(OsPdfCache.limparTudo());
     }
     await AppSession.clearSession();
 
@@ -573,9 +774,19 @@ class AuthService {
     await AuthDiag.snapshot('logout.depois');
 
     // Best-effort no ERP (não bloqueia a UI; token ativo já foi limpo).
+    // Com Manter conectado o token continua válido no ERP de propósito: ele é o
+    // cachedToken usado pelo "Entrar offline" (comportamento offline homologado).
+    // Sem Manter nada fica guardado no aparelho, então o token é revogado no ERP.
+    if (manter || tokenAtivo == null || tokenAtivo.isEmpty) {
+      AuthDiag.log('logout.api', {
+        'ok': false,
+        'motivo': manter ? 'manter_conectado_preserva_token' : 'sem_token',
+      });
+      return;
+    }
     unawaited(() async {
       try {
-        await _client.postJson('/auth/logout', auth: true);
+        await _client.postJson('/auth/logout', auth: true, bearer: tokenAtivo);
         AuthDiag.log('logout.api', {'ok': true});
       } catch (_) {
         AuthDiag.log('logout.api', {'ok': false});

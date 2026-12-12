@@ -5,6 +5,7 @@ import 'package:unitec_os_app/auth/auth_diag.dart';
 import 'package:unitec_os_app/auth/credential_store.dart';
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/app_version.dart';
+import 'package:unitec_os_app/config/erp_url.dart';
 import 'package:unitec_os_app/screens/home_screen.dart';
 import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/services/auth_service.dart';
@@ -57,6 +58,61 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  /// Último endereço do ERP aceito neste aparelho (o da abertura da tela, ou o confirmado).
+  late String _urlConfirmada = ErpUrl.normalize(ApiConfig.erpBaseUrl);
+
+  /// Mudar o endereço antes do login enviaria usuário/senha e o identificador do aparelho
+  /// a outro servidor. Se o aparelho já tem vínculo com um ERP (sessão/credenciais
+  /// offline), a troca só vale depois de o usuário confirmar. Retorna false e restaura
+  /// o endereço anterior se recusar.
+  Future<bool> _confirmarTrocaDeServidor() async {
+    final nova = ErpUrl.normalize(_url.text);
+    if (nova.isEmpty || nova == _urlConfirmada) return true;
+
+    final temVinculo = (AppSession.serverUid ?? '').trim().isNotEmpty ||
+        AppSession.offlineReady ||
+        await CredentialStore.hasVerifier();
+    if (!temVinculo) {
+      _urlConfirmada = nova;
+      return true;
+    }
+    if (!mounted) return false;
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Alterar servidor do ERP?'),
+        content: Text(
+          'Seu usuário e senha serão enviados para:\n\n$nova\n\n'
+          'Continue somente se este for o endereço oficial do seu ERP.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Alterar'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      _urlConfirmada = nova;
+      return true;
+    }
+    _url.text = _urlConfirmada;
+    return false;
+  }
+
+  /// Mensagem segura para o usuário (sem despejar a exceção crua).
+  String _mensagemDeFalha(Object e) {
+    if (e is ApiException) return e.message;
+    return 'Não foi possível concluir a conexão com o ERP. '
+        'Verifique o endereço e a conexão e tente novamente.';
+  }
+
   Future<void> _bootstrap() async {
     setState(() {
       _carregando = true;
@@ -67,6 +123,10 @@ class _LoginScreenState extends State<LoginScreen> {
     });
 
     await DeviceIdentity.ensureReady();
+    if (!mounted) return;
+
+    // Troca de servidor num aparelho que já tem vínculo exige confirmação explícita.
+    await _confirmarTrocaDeServidor();
     if (!mounted) return;
 
     // Autorização local (padrão FV): não depende da API para reabrir.
@@ -115,6 +175,7 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
       _url.text = found;
+      _urlConfirmada = ErpUrl.normalize(found);
       ApiConfig.setErpBaseUrl(found);
       await ApiConfig.saveUrl();
       _erpOnline = true;
@@ -155,7 +216,7 @@ class _LoginScreenState extends State<LoginScreen> {
       }
       if (!mounted) return;
       setState(() {
-        _erro = 'Falha ao conectar no ERP.\n$e';
+        _erro = _mensagemDeFalha(e);
         _carregando = false;
       });
     }
@@ -465,6 +526,9 @@ class _LoginScreenState extends State<LoginScreen> {
       _toast('Informe usuário e senha.');
       return;
     }
+
+    if (!await _confirmarTrocaDeServidor()) return;
+    if (!mounted) return;
 
     setState(() => _carregando = true);
     final anterior = ApiConfig.erpBaseUrl;

@@ -9,6 +9,7 @@ import 'package:unitec_os_app/screens/home_screen.dart';
 import 'package:unitec_os_app/screens/login_screen.dart';
 import 'package:unitec_os_app/screens/minhas_os_screen.dart';
 import 'package:unitec_os_app/screens/nova_os_screen.dart';
+import 'package:unitec_os_app/services/auth_service.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
@@ -39,11 +40,31 @@ Future<void> main() async {
   await ApiConfig.loadSavedUrl();
   await AppDiag.init();
   await AppSession.load();
+  try {
+    await AppSession.aplicarEscopoDados();
+  } catch (e) {
+    AppDiag.erro(operacao: 'sqlite.escopo', message: '$e', error: e);
+  }
+  AuthService.registrarTratamentoDeRecusa();
   // Padrão FV: NÃO promove cachedToken → sessão no boot.
   // Fechar/reabrir com token ativo → Home; após Sair (token limpo) → Login.
-  await AuthDiag.snapshot('boot');
-  await AppVersion.load();
-  await SyncService.instance.start();
+  try {
+    await AuthDiag.snapshot('boot');
+  } catch (e) {
+    AppDiag.erro(operacao: 'boot.snapshot', message: '$e', error: e);
+  }
+  try {
+    await AppVersion.load();
+  } catch (e) {
+    AppDiag.erro(operacao: 'boot.versao', message: '$e', error: e);
+  }
+  // Falha de SQLite/rede na partida não pode impedir o app de abrir (nem apagar dados):
+  // a tela de login/home continua disponível e o erro fica no diagnóstico.
+  try {
+    await SyncService.instance.start();
+  } catch (e) {
+    AppDiag.erro(operacao: 'sync.start', message: '$e', error: e);
+  }
   runApp(const UnitecOsApp());
 }
 
@@ -61,7 +82,28 @@ class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    AuthService.sessaoRecusada.addListener(_aoSessaoRecusada);
     WidgetsBinding.instance.addPostFrameCallback((_) => _verificarAtualizacao());
+  }
+
+  /// ERP recusou/revogou a sessão: volta ao login (OS pendentes continuam guardadas).
+  void _aoSessaoRecusada() {
+    final nav = _navigatorKey.currentState;
+    if (nav == null) return;
+    nav.pushNamedAndRemoveUntil(LoginScreen.route, (_) => false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = _navigatorKey.currentContext;
+      if (ctx == null || !ctx.mounted) return;
+      ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'O ERP encerrou esta sessão. Entre novamente. '
+            'Suas OS pendentes continuam salvas neste aparelho.',
+          ),
+          duration: Duration(seconds: 6),
+        ),
+      );
+    });
   }
 
   /// Ao abrir o app (no máximo 1x a cada 24 h): oferta a versão nova da GitHub Release.
@@ -75,6 +117,7 @@ class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    AuthService.sessaoRecusada.removeListener(_aoSessaoRecusada);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

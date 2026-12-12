@@ -767,8 +767,75 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     ].join(' • ');
   }
 
+  /// Já digitou algo? (cliente ou equipamento) — então sair sem salvar perderia dados.
+  bool get _temDadosDigitados => [
+        _buscaCliente,
+        _cliente,
+        _fantasia,
+        _cpfCnpj,
+        _telefone,
+        _email,
+        _cep,
+        _endereco,
+        _numero,
+        _bairro,
+        _cidade,
+        _uf,
+        _buscaEquipamento,
+        _equipamento,
+        _modelo,
+        _ano,
+        _numeroSerie,
+        _placa,
+        _km,
+        _cor,
+        _chassi,
+        _descricao2,
+        _problema,
+      ].any((c) => c.text.trim().isNotEmpty);
+
+  /// `true` = pode sair. Pergunta antes de descartar o que foi preenchido.
+  Future<bool> _confirmarSaida() async {
+    if (_salvando) return false;
+    if (!_temDadosDigitados) return true;
+    final sair = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Descartar nova OS?'),
+        content: const Text(
+          'Esta OS ainda não foi salva. Se sair agora, o que você preencheu será perdido.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Continuar editando'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Descartar'),
+          ),
+        ],
+      ),
+    );
+    return sair == true;
+  }
+
   @override
   Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final sair = await _confirmarSaida();
+        if (!mounted || !sair) return;
+        Navigator.of(context).pop();
+      },
+      child: _corpo(context),
+    );
+  }
+
+  Widget _corpo(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Nova OS')),
       body: ListView(
@@ -1234,7 +1301,7 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
           ),
           _gap(8),
           OutlinedButton(
-            onPressed: _salvando ? null : () => Navigator.of(context).pop(),
+            onPressed: _salvando ? null : () => Navigator.of(context).maybePop(),
             child: const Text('Cancelar'),
           ),
         ],

@@ -27,6 +27,7 @@ class IncluirPecaSheet extends StatefulWidget {
     this.descontoPctInicial = 0,
     this.descontoValorInicial = 0,
     this.qtdJaNaOs = 0,
+    this.qtdJaReservadaNaOs = 0,
   });
 
   final ProdutoResumo produto;
@@ -36,12 +37,15 @@ class IncluirPecaSheet extends StatefulWidget {
   final double descontoValorInicial;
   /// Quantidade já lançada deste produto na OS (para alerta de disponível).
   final double qtdJaNaOs;
+  /// Parte de [qtdJaNaOs] que já está reservada no ERP por esta própria OS.
+  final double qtdJaReservadaNaOs;
 
   static Future<IncluirPecaResult?> abrir(
     BuildContext context, {
     required ProdutoResumo produto,
     String confirmLabel = 'Incluir item',
     double qtdJaNaOs = 0,
+    double qtdJaReservadaNaOs = 0,
   }) {
     return showModalBottomSheet<IncluirPecaResult>(
       context: context,
@@ -51,6 +55,7 @@ class IncluirPecaSheet extends StatefulWidget {
         produto: produto,
         confirmLabel: confirmLabel,
         qtdJaNaOs: qtdJaNaOs,
+        qtdJaReservadaNaOs: qtdJaReservadaNaOs,
       ),
     );
   }
@@ -104,9 +109,14 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
 
   double get _qtdTotalPrevista => widget.qtdJaNaOs + _quantidade;
 
+  /// Disponível do ERP já exclui o que esta OS reservou; soma de volta essa parte para
+  /// comparar com o total da OS (sem contar a mesma quantidade duas vezes).
+  double get _disponivelParaEstaOs =>
+      widget.produto.estoqueDisponivel + widget.qtdJaReservadaNaOs;
+
   bool get _excedeDisponivel =>
       !widget.produto.isServico &&
-      _qtdTotalPrevista > widget.produto.estoqueDisponivel + 0.0005;
+      _qtdTotalPrevista > _disponivelParaEstaOs + 0.0005;
 
   void _syncFromPct() {
     if (_sincDesc) return;
@@ -173,7 +183,7 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
     // ON  → bloqueia inclusão acima do disponível (físico − reservas).
     // OFF → avisa e permite continuar; API ainda reserva no sync.
     if (_excedeDisponivel) {
-      final disp = fmtEstoque(widget.produto.estoqueDisponivel);
+      final disp = fmtEstoque(_disponivelParaEstaOs);
       if (AppSession.bloquearEstoqueNegativo) {
         await showDialog<void>(
           context: context,

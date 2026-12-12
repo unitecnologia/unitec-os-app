@@ -2,6 +2,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:unitec_os_app/auth/auth_diag.dart';
 import 'package:unitec_os_app/auth/credential_store.dart';
 import 'package:unitec_os_app/auth/secure_store.dart';
+import 'package:unitec_os_app/data/local/app_database.dart';
 
 /// Sessão do técnico — alinhada ao FV (`AppConfig` + `clearSession`):
 /// - [token] ativo = sessão logada ([isLoggedIn])
@@ -22,6 +23,7 @@ class AppSession {
   static const _kManter = 'unitec_os_manter_conectado';
   static const _kBloquearEstoqueNegativo = 'unitec_os_bloquear_estoque_negativo';
   static const _kOfflineReady = 'unitec_os_offline_ready';
+  static const _kServerUid = 'unitec_os_server_uid';
 
   static final _secure = SecureStore.instance;
 
@@ -46,7 +48,32 @@ class AppSession {
   /// Credenciais offline gravadas (Manter conectado) — não implica sessão ativa.
   static bool offlineReady = false;
 
+  /// Identificador do ERP que emitiu a sessão (estável entre LAN e túnel).
+  static String? serverUid;
+
   static bool get isLoggedIn => token != null && token!.isNotEmpty;
+
+  /// Escopo dos dados locais: servidor + empresa + usuário (null sem usuário).
+  static String? get escopoDados {
+    final u = userId;
+    final e = empresaId;
+    if (u == null || u <= 0 || e == null || e <= 0) return null;
+    final s = (serverUid == null || serverUid!.trim().isEmpty)
+        ? 'srv0'
+        : serverUid!.trim();
+    return '$s|$e|$u';
+  }
+
+  /// Aponta o banco/caches locais para o escopo atual da sessão.
+  /// Chamar no boot e após qualquer mudança de usuário, empresa ou servidor.
+  static Future<void> aplicarEscopoDados() async {
+    await AppDatabase.instance.usarEscopo(
+      escopoDados,
+      userId: userId,
+      empresaId: empresaId,
+      nomesUsuario: [tecnico, usuario, usuarioLogin, loginCampo],
+    );
+  }
 
   /// Carrega perfil + token ATIVO. Nunca promove cachedToken → sessão
   /// (padrão FV: após Sair o app fica na tela de login até nova autenticação).
@@ -91,6 +118,7 @@ class AppSession {
     manterConectado = prefs.getBool(_kManter) ?? false;
     bloquearEstoqueNegativo = prefs.getBool(_kBloquearEstoqueNegativo) ?? false;
     offlineReady = prefs.getBool(_kOfflineReady) ?? false;
+    serverUid = prefs.getString(_kServerUid);
 
     AuthDiag.log('session.load', {
       'isLoggedIn': isLoggedIn,
@@ -103,6 +131,15 @@ class AppSession {
       'tokenAtivo': isLoggedIn ? 'presente' : 'ausente',
       'promoveuCache': false,
     });
+  }
+
+  /// Atualiza só o bloqueio de estoque negativo (vindo da sincronização do catálogo),
+  /// sem reescrever o restante do perfil/sessão.
+  static Future<void> atualizarBloqueioEstoqueNegativo(bool valor) async {
+    if (bloquearEstoqueNegativo == valor) return;
+    bloquearEstoqueNegativo = valor;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kBloquearEstoqueNegativo, valor);
   }
 
   /// Persiste perfil em prefs primeiro (como FV), depois o token ativo no secure.
@@ -118,6 +155,12 @@ class AppSession {
     await prefs.setString(_kUsuarioLogin, usuarioLogin);
     await prefs.setString(_kLoginCampo, loginCampo);
     await prefs.setString(_kTecnico, tecnico);
+
+    if (serverUid != null && serverUid!.isNotEmpty) {
+      await prefs.setString(_kServerUid, serverUid!);
+    } else {
+      await prefs.remove(_kServerUid);
+    }
 
     if (userId != null) {
       await prefs.setInt(_kUserId, userId!);
@@ -245,6 +288,12 @@ class AppSession {
       estoqueNome = null;
       await CredentialStore.clearAuthSecrets();
       await clearPersisted();
+      serverUid = null;
+      try {
+        // Sem usuário identificado: banco do escopo anterior fica guardado (OS pendentes
+        // intactas) e o app passa a usar o banco "sem escopo".
+        await aplicarEscopoDados();
+      } catch (_) {}
       AuthDiag.log('session.clearSession', {'preservouOffline': false});
       return;
     }
@@ -278,6 +327,7 @@ class AppSession {
     await prefs.remove(_kManter);
     await prefs.remove(_kBloquearEstoqueNegativo);
     await prefs.remove(_kOfflineReady);
+    await prefs.remove(_kServerUid);
   }
 
   /// Limpeza total (sem Manter / desconectar).

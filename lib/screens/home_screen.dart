@@ -515,6 +515,12 @@ class _SyncCard extends StatelessWidget {
           color = Colors.orange;
           label = sync.semRede ? 'Sem internet' : 'ERP offline';
           extra = 'Catálogo local disponível · envio exige rede';
+        } else if (sync.comErro) {
+          color = Colors.deepOrange;
+          final n = sync.bloqueados;
+          label = n == 1 ? '1 pendência com erro' : '$n pendências com erro';
+          extra = 'Os dados estão guardados. Abra a OS para ver o motivo '
+              'ou toque em atualizar para tentar de novo.';
         } else if (sync.lastError != null && sync.lastError!.isNotEmpty) {
           color = Colors.red;
           label = 'Erro de sincronização';

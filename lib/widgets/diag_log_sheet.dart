@@ -5,7 +5,7 @@ import 'package:unitec_os_app/auth/auth_diag.dart';
 import 'package:unitec_os_app/diag/app_diag.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
 
-/// Bottom sheet do Log de diagnóstico (login e Configurações).
+/// Bottom sheet do Log de diagnóstico (login).
 Future<void> mostrarLogDiagnostico(BuildContext context) async {
   await AppDiag.init();
   await AuthDiag.snapshot('ui.diag');

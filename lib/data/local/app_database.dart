@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
@@ -14,21 +16,251 @@ class AppDatabase {
   AppDatabase._();
   static final AppDatabase instance = AppDatabase._();
 
-  Database? _db;
   final _uuid = const Uuid();
 
-  Future<Database> get db async {
-    if (_db != null) return _db!;
+  // ── Isolamento por servidor + empresa + usuário ────────────────────────────
+  // Cada escopo tem o PRÓPRIO arquivo SQLite (OS, fila de sincronização, catálogo
+  // e meta). Assim nada de um usuário/empresa/servidor aparece, é sincronizado ou
+  // enviado com o token de outro, e OS pendentes continuam guardadas no arquivo do
+  // seu dono até ele entrar de novo.
+  static const _nomeLegado = 'unitec_os.db';
+  static const _nomeSemEscopo = 'unitec_os_anon.db';
+  static const _servidorDesconhecido = 'srv0';
+
+  final _abertos = <String, Database>{};
+  final _abrindo = <String, Future<Database>>{};
+  String? _escopoKey;
+  bool _legadoReivindicado = false;
+  String _tagPasta = 'sc_anon';
+
+  /// Escopo ativo (`servidor|empresa|usuário`) ou null sem usuário identificado.
+  String? get escopoAtual => _escopoKey;
+
+  /// Tag curta para separar caches em disco por escopo.
+  String get escopoTag => _tagPasta;
+
+  /// True quando este escopo herdou o arquivo anterior à separação por escopo.
+  /// Nesse caso as pastas de mídia antigas (sem tag) continuam sendo as dele.
+  bool get usaPastasLegadas => _legadoReivindicado;
+
+  /// Subpasta de disco do escopo atual dentro de [base] ('' no escopo que herdou o legado).
+  String get subpastaEscopo => _legadoReivindicado ? '' : _tagPasta;
+
+  static String _hash8(String v) =>
+      sha1.convert(utf8.encode(v)).toString().substring(0, 8);
+
+  String _arquivoDoEscopo(String? key) {
+    if (key == null) return _nomeSemEscopo;
+    return 'unitec_os_${_hash8(key)}.db';
+  }
+
+  /// Ativa o banco do escopo informado (cria/migra se preciso).
+  /// Deve ser chamado no boot e sempre que usuário/empresa/servidor mudarem.
+  Future<void> usarEscopo(
+    String? key, {
+    int? userId,
+    int? empresaId,
+    List<String> nomesUsuario = const [],
+  }) async {
     final dir = await getApplicationDocumentsDirectory();
-    final path = p.join(dir.path, 'unitec_os.db');
+    if (key == _escopoKey &&
+        _abertos.containsKey(p.join(dir.path, _arquivoDoEscopo(key)))) {
+      return;
+    }
+    if (key != null) {
+      await _migrarParaEscopo(
+        dir.path,
+        key,
+        userId: userId,
+        empresaId: empresaId,
+        nomesUsuario: nomesUsuario,
+      );
+    }
+    final database = await _abrirArquivo(p.join(dir.path, _arquivoDoEscopo(key)));
+    var legado = false;
     try {
-      _db = await openDatabase(
+      final rows = await database.query(
+        'sync_meta',
+        where: 'key = ?',
+        whereArgs: ['escopo_legado'],
+        limit: 1,
+      );
+      legado = rows.isNotEmpty && '${rows.first['value']}' == '1';
+    } catch (_) {}
+    _legadoReivindicado = legado;
+    _tagPasta = key == null ? 'sc_anon' : 'sc_${_hash8(key)}';
+    _escopoKey = key;
+    AppDiag.info(
+      'sqlite.escopo',
+      message: 'Escopo de dados ativado',
+      campos: {
+        'arquivo': _arquivoDoEscopo(key),
+        'legado': legado,
+        'comEscopo': key != null,
+      },
+    );
+  }
+
+  /// Traz para o escopo [key] dados já existentes que lhe pertencem:
+  /// 1) mesmo usuário/empresa antes de o servidor ser identificado (`srv0`);
+  /// 2) banco único anterior à separação, só se o último dono conhecido for este usuário.
+  Future<void> _migrarParaEscopo(
+    String dir,
+    String key, {
+    int? userId,
+    int? empresaId,
+    List<String> nomesUsuario = const [],
+  }) async {
+    final destino = p.join(dir, _arquivoDoEscopo(key));
+    if (await File(destino).exists()) return;
+
+    final partes = key.split('|');
+    if (partes.length == 3 && partes[0] != _servidorDesconhecido) {
+      final antigoKey = '$_servidorDesconhecido|${partes[1]}|${partes[2]}';
+      final antigo = p.join(dir, _arquivoDoEscopo(antigoKey));
+      if (await File(antigo).exists()) {
+        await _fecharArquivo(antigo);
+        await _moverBanco(antigo, destino);
+        return;
+      }
+    }
+
+    final legado = p.join(dir, _nomeLegado);
+    if (!await File(legado).exists()) return;
+    if (!await _legadoPertenceA(
+      legado,
+      userId: userId,
+      empresaId: empresaId,
+      nomesUsuario: nomesUsuario,
+    )) {
+      // Dono não confirmado: o arquivo antigo (e suas pendências) fica intacto,
+      // à espera do usuário correto.
+      return;
+    }
+    await _fecharArquivo(legado);
+    await _moverBanco(legado, destino);
+    // Marca o banco herdado (mantém pastas de mídia antigas e evita nova reivindicação).
+    final herdado = await _abrirArquivo(destino);
+    await herdado.insert(
+      'sync_meta',
+      {'key': 'escopo_legado', 'value': '1'},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<bool> _legadoPertenceA(
+    String caminho, {
+    int? userId,
+    int? empresaId,
+    List<String> nomesUsuario = const [],
+  }) async {
+    Database? ro;
+    try {
+      ro = await openDatabase(caminho, readOnly: true, singleInstance: false);
+      final rows = await ro.query('sync_meta');
+      String? dono;
+      String? emp;
+      for (final r in rows) {
+        if ('${r['key']}' == 'sync_owner_user_id') dono = '${r['value']}'.trim();
+        if ('${r['key']}' == 'sync_owner_empresa_id') emp = '${r['value']}'.trim();
+      }
+      if (dono != null && dono.isNotEmpty) {
+        if (userId == null || empresaId == null) return false;
+        return dono == '$userId' && (emp == null || emp.isEmpty || emp == '$empresaId');
+      }
+
+      // Dono desconhecido (instalação antiga): NÃO entrega ao primeiro que entrar.
+      // Só herda se TODAS as OS do arquivo tiverem como técnico este usuário.
+      final nomes = nomesUsuario.map(_normalizarNome).where((n) => n.isNotEmpty).toSet();
+      if (nomes.isEmpty) return false;
+      final tecnicos = await ro.rawQuery(
+        "SELECT DISTINCT tecnico FROM ordens WHERE TRIM(IFNULL(tecnico,'')) <> ''",
+      );
+      if (tecnicos.isEmpty) return false;
+      for (final r in tecnicos) {
+        if (!nomes.contains(_normalizarNome('${r['tecnico']}'))) return false;
+      }
+      return true;
+    } catch (_) {
+      // Sem conseguir ler o arquivo, preserva-o.
+      return false;
+    } finally {
+      try {
+        await ro?.close();
+      } catch (_) {}
+    }
+  }
+
+  static String _normalizarNome(String v) =>
+      v.trim().toUpperCase().replaceAll(RegExp(r'\s+'), ' ');
+
+  Future<void> _fecharArquivo(String caminho) async {
+    final aberto = _abertos.remove(caminho);
+    _abrindo.remove(caminho);
+    try {
+      await aberto?.close();
+    } catch (_) {}
+  }
+
+  Future<void> _moverBanco(String origem, String destino) async {
+    await File(origem).rename(destino);
+    for (final sufixo in const ['-journal', '-wal', '-shm']) {
+      final extra = File('$origem$sufixo');
+      if (await extra.exists()) {
+        try {
+          await extra.rename('$destino$sufixo');
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<Database> get db async {
+    final dir = await getApplicationDocumentsDirectory();
+    return _abrirArquivo(p.join(dir.path, _arquivoDoEscopo(_escopoKey)));
+  }
+
+  Future<Database> _abrirArquivo(String path) {
+    final pronto = _abertos[path];
+    if (pronto != null) return Future.value(pronto);
+    final andamento = _abrindo[path];
+    if (andamento != null) return andamento;
+    final f = _abrirNovo(path).then((d) {
+      _abertos[path] = d;
+      _abrindo.remove(path);
+      return d;
+    }).catchError((Object e) {
+      _abrindo.remove(path);
+      throw e;
+    });
+    _abrindo[path] = f;
+    return f;
+  }
+
+  /// Abre o arquivo; em falha passageira (arquivo em uso, I/O) tenta mais uma vez.
+  /// Nunca apaga nem recria o arquivo: em falha persistente o erro sobe e os dados
+  /// continuam no disco para uma próxima abertura.
+  Future<Database> _abrirNovo(String path) async {
+    try {
+      return await _abrirNovoUmaVez(path);
+    } catch (_) {
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      return _abrirNovoUmaVez(path);
+    }
+  }
+
+  Future<Database> _abrirNovoUmaVez(String path) async {
+    try {
+      return await openDatabase(
         path,
-        version: 9,
+        version: 10,
+        // App mais antigo abrindo um banco de versão maior: segue com o arquivo como está
+        // (sem apagar nem recriar), em vez de falhar a abertura.
+        onDowngrade: (db, oldVersion, newVersion) async {},
         onCreate: (db, version) async {
           await _createOrdens(db);
           await _createSyncQueue(db);
           await _createCatalogo(db);
+          await _createOsVersao(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -63,13 +295,19 @@ class AppDatabase {
           if (oldVersion < 9) {
             await _upgradeOrdensV9(db);
           }
+          if (oldVersion < 10) {
+            await _ensureColumn(db, 'sync_queue', 'last_error', 'TEXT');
+            await _ensureColumn(db, 'sync_queue', 'last_error_code', 'TEXT');
+            await _ensureColumn(db, 'sync_queue', 'last_error_at', 'TEXT');
+            await _ensureColumn(db, 'sync_queue', 'blocked', 'INTEGER NOT NULL DEFAULT 0');
+            await _createOsVersao(db);
+          }
         },
       );
     } catch (e) {
       AppDiag.erro(operacao: 'sqlite.open', message: '$e', error: e);
       rethrow;
     }
-    return _db!;
   }
 
   Future<void> _createOrdens(Database db) async {
@@ -203,7 +441,22 @@ class AppDatabase {
         local_uuid TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_error_code TEXT,
+        last_error_at TEXT,
+        blocked INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+  }
+
+  /// Versão (`updated_at`) da OS no ERP na última leitura/gravação deste aparelho.
+  /// Tabela à parte: o `INSERT OR REPLACE` das OS não a apaga.
+  Future<void> _createOsVersao(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS os_versao (
+        server_id INTEGER PRIMARY KEY,
+        versao TEXT NOT NULL
       )
     ''');
   }
@@ -373,8 +626,20 @@ class AppDatabase {
     required List<String> grupos,
     required bool wipeGrupos,
   }) async {
-    final batch = txn.batch();
+    // Lotes de 400 operações com respiro entre eles: catálogo grande não monta (nem
+    // monopoliza o isolate da interface com) dezenas de milhares de operações de uma vez.
+    var batch = txn.batch();
+    var ops = 0;
+    Future<void> respirar() async {
+      if (++ops < 400) return;
+      await batch.commit(noResult: true);
+      batch = txn.batch();
+      ops = 0;
+      await Future<void>.delayed(Duration.zero);
+    }
+
     for (final c in clientes) {
+      await respirar();
       final id = c['id'] is int ? c['id'] as int : int.tryParse('${c['id'] ?? ''}');
       if (id == null) continue;
       final ativo = c['ativo'] != false && c['ativo'] != 0;
@@ -403,6 +668,7 @@ class AppDatabase {
       );
     }
     for (final p in produtos) {
+      await respirar();
       final id = p['id'] is int ? p['id'] as int : int.tryParse('${p['id'] ?? ''}');
       if (id == null) continue;
       final ativo = p['ativo'] != false && p['ativo'] != 0;
@@ -436,6 +702,7 @@ class AppDatabase {
       );
     }
     for (final g in grupos) {
+      await respirar();
       final nome = g.trim();
       if (nome.isEmpty) continue;
       batch.insert(
@@ -645,11 +912,6 @@ descricao COLLATE NOCASE''';
     );
   }
 
-  Future<List<OrdemServico>> listOrdens() async {
-    final rows = await (await db).query('ordens', orderBy: 'updated_at DESC');
-    return rows.map(_fromRow).toList();
-  }
-
   static const _colsLista = [
     'local_uuid',
     'server_id',
@@ -781,7 +1043,35 @@ descricao COLLATE NOCASE''';
     return null;
   }
 
-  Future<void> upsertFromServer(OrdemServico os) async {
+  /// `updated_at` do JSON da OS no ERP (versão para a checagem de conflito).
+  static String? versaoDoJson(Object? data) {
+    if (data is! Map) return null;
+    final v = '${data['updated_at'] ?? ''}'.trim();
+    return v.isEmpty ? null : v;
+  }
+
+  Future<void> salvarVersao(int? serverId, String? versao) async {
+    if (serverId == null || versao == null || versao.isEmpty) return;
+    await (await db).insert(
+      'os_versao',
+      {'server_id': serverId, 'versao': versao},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<String?> versaoDe(int serverId) async {
+    final rows = await (await db).query(
+      'os_versao',
+      where: 'server_id = ?',
+      whereArgs: [serverId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final v = '${rows.first['versao'] ?? ''}'.trim();
+    return v.isEmpty ? null : v;
+  }
+
+  Future<void> upsertFromServer(OrdemServico os, {String? versao}) async {
     if (os.id == null) return;
     final database = await db;
     final existing = await database.query(
@@ -792,7 +1082,8 @@ descricao COLLATE NOCASE''';
     );
 
     if (existing.isNotEmpty && (existing.first['dirty'] as int? ?? 0) == 1) {
-      // Não sobrescreve alteração local pendente.
+      // Não sobrescreve alteração local pendente (a versão base permanece a antiga:
+      // o envio detecta se o ERP mudou nesse meio-tempo).
       return;
     }
 
@@ -800,7 +1091,7 @@ descricao COLLATE NOCASE''';
       final criacaoPendente = await database.query(
         'sync_queue',
         columns: ['id'],
-        where: "tipo = 'create'",
+        where: "tipo = 'create' AND blocked = 0",
         limit: 1,
       );
       if (criacaoPendente.isNotEmpty) {
@@ -815,6 +1106,7 @@ descricao COLLATE NOCASE''';
     await _substituirLinha(
       os.copyWith(localUuid: localUuid, dirty: false, pendingSync: false),
     );
+    await salvarVersao(os.id, versao);
   }
 
   Future<OrdemServico> saveLocal(OrdemServico os, {required String tipoFila}) async {
@@ -825,27 +1117,278 @@ descricao COLLATE NOCASE''';
       dirty: true,
       pendingSync: true,
     );
-    await database.insert(
-      'ordens',
-      _toRow(saved),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-    await database.insert('sync_queue', {
-      'tipo': tipoFila,
-      'local_uuid': localUuid,
-      'payload_json': jsonEncode(saved.toJson()),
-      'created_at': DateTime.now().toIso8601String(),
-      'attempts': 0,
+    // Linha e fila na mesma transação: não sobra OS "suja" sem item na fila (nem o inverso).
+    await database.transaction((txn) async {
+      await txn.insert(
+        'ordens',
+        _toRow(saved),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await txn.insert('sync_queue', {
+        'tipo': tipoFila,
+        'local_uuid': localUuid,
+        'payload_json': jsonEncode(saved.toJson()),
+        'created_at': DateTime.now().toIso8601String(),
+        'attempts': 0,
+      });
     });
     return saved;
   }
 
-  Future<List<Map<String, dynamic>>> pendingQueue() async {
-    return (await db).query('sync_queue', orderBy: 'id ASC');
+  /// Grava o atendimento (linha completa da OS + item único `update` da fila) numa
+  /// só transação. Preserva `iniciar`/`finalizar` já pedidos em item anterior e não
+  /// perde colunas que o atendimento não edita (cliente_id, descontos, datas de filtro).
+  Future<({OrdemServico os, bool iniciar, bool finalizar, int queueId, String payload})>
+      gravarAtendimento(
+    OrdemServico os, {
+    required bool iniciar,
+    required bool finalizar,
+  }) async {
+    final database = await db;
+    var localUuid = os.localUuid;
+    if ((localUuid == null || localUuid.isEmpty) && os.id != null) {
+      localUuid = (await getByKey('s:${os.id}'))?.localUuid;
+    }
+    localUuid ??= newLocalUuid();
+
+    return database.transaction((txn) async {
+      final existentes = await txn.query(
+        'ordens',
+        where: 'local_uuid = ?',
+        whereArgs: [localUuid],
+        limit: 1,
+      );
+      final linha = existentes.isEmpty ? null : existentes.first;
+      final offlineExistente =
+          linha == null ? null : '${linha['numero_offline'] ?? ''}'.trim();
+      final numeroAtual = linha == null ? os.numero : '${linha['numero'] ?? os.numero}';
+      final numeroOffline = () {
+        final doModelo = (os.numeroOffline ?? '').trim();
+        if (doModelo.isNotEmpty) return doModelo;
+        if (offlineExistente != null && offlineExistente.isNotEmpty) {
+          return offlineExistente;
+        }
+        if (numeroAtual.startsWith('OFF-')) return numeroAtual;
+        return null;
+      }();
+
+      final next = os.copyWith(
+        localUuid: localUuid,
+        numeroOffline: numeroOffline,
+        // Campos que a tela de atendimento não carrega: vêm da linha já gravada.
+        clienteId: os.clienteId ??
+            (linha?['cliente_id'] is int ? linha!['cliente_id'] as int : null),
+        vlDescPecas: os.vlDescPecas != 0
+            ? os.vlDescPecas
+            : _toDouble(linha?['vl_desc_pecas']),
+        vlDescServicos: os.vlDescServicos != 0
+            ? os.vlDescServicos
+            : _toDouble(linha?['vl_desc_servicos']),
+        dirty: true,
+        pendingSync: true,
+      );
+
+      await txn.insert(
+        'ordens',
+        _toRow(next),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+
+      var iniciarFila = iniciar;
+      var finalizarFila = finalizar;
+      final anteriores = await txn.query(
+        'sync_queue',
+        where: 'local_uuid = ? AND tipo = ?',
+        whereArgs: [localUuid, 'update'],
+      );
+      for (final row in anteriores) {
+        final raw = jsonDecode('${row['payload_json']}');
+        if (raw is! Map) continue;
+        if (raw['iniciar_atendimento'] == true) iniciarFila = true;
+        if (raw['finalizar'] == true) finalizarFila = true;
+      }
+      await txn.delete(
+        'sync_queue',
+        where: 'local_uuid = ? AND tipo = ?',
+        whereArgs: [localUuid, 'update'],
+      );
+
+      final payload = jsonEncode(
+        next.toJson()
+          ..['iniciar_atendimento'] = iniciarFila
+          ..['finalizar'] = finalizarFila,
+      );
+      final queueId = await txn.insert('sync_queue', {
+        'tipo': 'update',
+        'local_uuid': localUuid,
+        'payload_json': payload,
+        'created_at': DateTime.now().toIso8601String(),
+        'attempts': 0,
+      });
+      return (
+        os: next,
+        iniciar: iniciarFila,
+        finalizar: finalizarFila,
+        queueId: queueId,
+        payload: payload,
+      );
+    });
+  }
+
+  /// Fila pronta para envio (itens em quarentena ficam de fora — ver [pendingQueue] com
+  /// `incluirBloqueados`).
+  Future<List<Map<String, dynamic>>> pendingQueue({bool incluirBloqueados = false}) async {
+    return (await db).query(
+      'sync_queue',
+      where: incluirBloqueados ? null : 'blocked = 0',
+      orderBy: 'id ASC',
+    );
+  }
+
+  Future<Map<String, dynamic>?> itemDaFila(int id) async {
+    final rows = await (await db).query(
+      'sync_queue',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : Map<String, dynamic>.from(rows.first);
   }
 
   Future<void> removeQueueItem(int id) async {
     await (await db).delete('sync_queue', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// Remove o item só se ele continua exatamente como foi enviado (nenhuma edição nova
+  /// entrou na fila durante o envio). Devolve false quando mudou — o item permanece.
+  Future<bool> removerItemSeIgual(int id, String payloadEnviado) async {
+    final database = await db;
+    final n = await database.delete(
+      'sync_queue',
+      where: 'id = ? AND payload_json = ?',
+      whereArgs: [id, payloadEnviado],
+    );
+    return n > 0;
+  }
+
+  /// Registra falha passageira (item continua ativo, só guarda o motivo).
+  Future<void> registrarFalhaFila(int id, String motivo, {String? code}) async {
+    await (await db).rawUpdate(
+      'UPDATE sync_queue SET attempts = attempts + 1, last_error = ?, '
+      'last_error_code = ?, last_error_at = ? WHERE id = ?',
+      [motivo, code, DateTime.now().toIso8601String(), id],
+    );
+  }
+
+  /// Quarentena: o item é MANTIDO com o motivo e deixa de travar os demais.
+  Future<void> quarentenar(int id, String motivo, {String? code}) async {
+    await (await db).rawUpdate(
+      'UPDATE sync_queue SET attempts = attempts + 1, blocked = 1, last_error = ?, '
+      'last_error_code = ?, last_error_at = ? WHERE id = ?',
+      [motivo, code, DateTime.now().toIso8601String(), id],
+    );
+  }
+
+  /// Quarentena dos itens `update` de uma OS (usado quando o PUT imediato é recusado).
+  Future<void> quarentenarUpdatesDaOs(String localUuid, String motivo, {String? code}) async {
+    await (await db).rawUpdate(
+      "UPDATE sync_queue SET blocked = 1, last_error = ?, last_error_code = ?, "
+      "last_error_at = ? WHERE local_uuid = ? AND tipo = 'update'",
+      [motivo, code, DateTime.now().toIso8601String(), localUuid],
+    );
+  }
+
+  /// Devolve à fila ativa os itens em quarentena (nova tentativa). Conflitos de versão
+  /// exigem decisão do usuário e só voltam com [incluirConflitos].
+  Future<int> liberarQuarentena({String? localUuid, bool incluirConflitos = false}) async {
+    final where = StringBuffer('blocked = 1');
+    final args = <Object?>[];
+    if (!incluirConflitos) {
+      where.write(" AND IFNULL(last_error_code,'') <> 'os_conflito'");
+    }
+    if (localUuid != null) {
+      where.write(' AND local_uuid = ?');
+      args.add(localUuid);
+    }
+    return (await db).update(
+      'sync_queue',
+      {'blocked': 0},
+      where: where.toString(),
+      whereArgs: args,
+    );
+  }
+
+  Future<int> blockedCount() async {
+    final r = await (await db).rawQuery(
+      'SELECT COUNT(*) AS c FROM sync_queue WHERE blocked = 1',
+    );
+    return (r.first['c'] as int?) ?? 0;
+  }
+
+  /// Primeiro erro pendente (quarentena) da OS — para o aviso na tela de atendimento.
+  Future<({int id, String tipo, String motivo, String? code})?> erroDaOs(
+    String localUuid,
+  ) async {
+    final rows = await (await db).query(
+      'sync_queue',
+      where: 'local_uuid = ? AND blocked = 1',
+      whereArgs: [localUuid],
+      orderBy: 'id ASC',
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final r = rows.first;
+    return (
+      id: r['id'] as int,
+      tipo: '${r['tipo']}',
+      motivo: '${r['last_error'] ?? 'Falha ao sincronizar.'}',
+      code: r['last_error_code']?.toString(),
+    );
+  }
+
+  /// `local_uuid` das OS com pendência em quarentena (marca nos cards da lista).
+  Future<Set<String>> osComErro() async {
+    final rows = await (await db).rawQuery(
+      'SELECT DISTINCT local_uuid FROM sync_queue WHERE blocked = 1',
+    );
+    return rows.map((r) => '${r['local_uuid']}').toSet();
+  }
+
+  /// Descarta as edições pendentes (`update`) da OS — usado ao escolher a versão do ERP.
+  Future<void> descartarUpdatesDaOs(String localUuid) async {
+    await (await db).delete(
+      'sync_queue',
+      where: "local_uuid = ? AND tipo = 'update'",
+      whereArgs: [localUuid],
+    );
+  }
+
+  /// Remove OS que não existem mais para este técnico no ERP (excluídas ou reatribuídas).
+  /// Nunca apaga OS sem `server_id`, suja, ou com item na fila. Devolve quantas removeu.
+  Future<int> removerOrdensForaDoEscopo(Set<int> idsNoErp) async {
+    final database = await db;
+    final rows = await database.rawQuery('''
+      SELECT o.local_uuid AS local_uuid, o.server_id AS server_id
+      FROM ordens o
+      WHERE o.server_id IS NOT NULL
+        AND o.dirty = 0
+        AND o.pending_sync = 0
+        AND NOT EXISTS (SELECT 1 FROM sync_queue q WHERE q.local_uuid = o.local_uuid)
+    ''');
+    final remover = rows.where((r) {
+      final sid = r['server_id'];
+      return sid is int && !idsNoErp.contains(sid);
+    }).toList();
+    if (remover.isEmpty) return 0;
+    await database.transaction((txn) async {
+      final batch = txn.batch();
+      for (final r in remover) {
+        batch.delete('ordens', where: 'local_uuid = ?', whereArgs: [r['local_uuid']]);
+        batch.delete('os_versao', where: 'server_id = ?', whereArgs: [r['server_id']]);
+      }
+      await batch.commit(noResult: true);
+    });
+    return remover.length;
   }
 
   /// Grava só o id e o número oficiais. Não troca o `local_uuid` nem apaga atendimento local.
@@ -854,7 +1397,9 @@ descricao COLLATE NOCASE''';
     required int serverId,
     required String numeroOficial,
     OrdemServico? fallback,
+    String? versao,
   }) async {
+    await salvarVersao(serverId, versao);
     final database = await db;
     final rows = await database.query(
       'ordens',
@@ -897,7 +1442,7 @@ descricao COLLATE NOCASE''';
     );
   }
 
-  Future<void> markSynced(String localUuid, OrdemServico serverOs) async {
+  Future<void> markSynced(String localUuid, OrdemServico serverOs, {String? versao}) async {
     await _substituirLinha(
       serverOs.copyWith(
         localUuid: localUuid,
@@ -905,6 +1450,7 @@ descricao COLLATE NOCASE''';
         pendingSync: false,
       ),
     );
+    await salvarVersao(serverOs.id, versao);
   }
 
   /// Alinha `pending_sync` com a fila real da OS (após create/update/mídia).
@@ -977,39 +1523,42 @@ descricao COLLATE NOCASE''';
       localUuid ??= newLocalUuid();
     }
 
-    final existente = await database.query(
-      'ordens',
-      where: 'local_uuid = ?',
-      whereArgs: [localUuid],
-      limit: 1,
-    );
-    final agora = DateTime.now().toIso8601String();
-    if (existente.isEmpty) {
-      await database.insert(
+    final uuidFinal = localUuid;
+    // Linha + fila juntas: sem relato gravado só pela metade.
+    await database.transaction((txn) async {
+      final existente = await txn.query(
         'ordens',
-        _toRow(os.copyWith(
-          localUuid: localUuid,
-          servicoRealizado: texto,
-          dirty: true,
-          pendingSync: true,
-        )),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-    } else {
-      await database.update(
-        'ordens',
-        {
-          'servico_realizado': texto,
-          'dirty': 1,
-          'pending_sync': 1,
-          'updated_at': agora,
-        },
         where: 'local_uuid = ?',
-        whereArgs: [localUuid],
+        whereArgs: [uuidFinal],
+        limit: 1,
       );
-    }
-
-    await _mesclarServicoRealizadoNaFila(localUuid, texto);
+      final agora = DateTime.now().toIso8601String();
+      if (existente.isEmpty) {
+        await txn.insert(
+          'ordens',
+          _toRow(os.copyWith(
+            localUuid: uuidFinal,
+            servicoRealizado: texto,
+            dirty: true,
+            pendingSync: true,
+          )),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      } else {
+        await txn.update(
+          'ordens',
+          {
+            'servico_realizado': texto,
+            'dirty': 1,
+            'pending_sync': 1,
+            'updated_at': agora,
+          },
+          where: 'local_uuid = ?',
+          whereArgs: [uuidFinal],
+        );
+      }
+      await _mesclarServicoRealizadoNaFila(txn, uuidFinal, texto);
+    });
     return (await getByKey('l:$localUuid')) ??
         os.copyWith(
           localUuid: localUuid,
@@ -1020,10 +1569,10 @@ descricao COLLATE NOCASE''';
   }
 
   Future<void> _mesclarServicoRealizadoNaFila(
+    DatabaseExecutor database,
     String localUuid,
     String texto,
   ) async {
-    final database = await db;
     final itens = await database.query(
       'sync_queue',
       where: 'local_uuid = ? AND tipo IN (?, ?)',

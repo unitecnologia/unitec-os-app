@@ -105,11 +105,27 @@ class _ProdutoFotoImageState extends State<ProdutoFotoImage> {
     );
   }
 
+  /// Tamanho de decodificação: a miniatura de 48 px não decodifica a foto original de
+  /// vários MB. Sem largura/altura (visualizador), limita o lado maior a [_decodificacaoMaxima].
+  static const _decodificacaoMaxima = 1600;
+
+  ({int? w, int? h}) _tamanhoDecodificado(BuildContext context) {
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 3.0);
+    final w = widget.width;
+    final h = widget.height;
+    if (w != null && w.isFinite && w > 0) return (w: (w * dpr).ceil(), h: null);
+    if (h != null && h.isFinite && h > 0) return (w: null, h: (h * dpr).ceil());
+    return (w: _decodificacaoMaxima, h: null);
+  }
+
   Widget _fromFile(String path) {
+    final tam = _tamanhoDecodificado(context);
     return Image.file(
       File(path),
       width: widget.width,
       height: widget.height,
+      cacheWidth: tam.w,
+      cacheHeight: tam.h,
       fit: widget.fit,
       errorBuilder: (_, _, _) => _fromNetworkOrPlaceholder(),
     );
@@ -118,10 +134,13 @@ class _ProdutoFotoImageState extends State<ProdutoFotoImage> {
   Widget _fromNetworkOrPlaceholder() {
     final url = widget.networkUrl?.trim() ?? '';
     if (url.isEmpty) return _placeholder();
+    final tam = _tamanhoDecodificado(context);
     return Image.network(
       url,
       width: widget.width,
       height: widget.height,
+      cacheWidth: tam.w,
+      cacheHeight: tam.h,
       fit: widget.fit,
       errorBuilder: (_, _, _) => _placeholder(),
       loadingBuilder: (context, child, progress) {
