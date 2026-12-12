@@ -7,7 +7,7 @@ import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/ui/fv_brand.dart';
 import 'package:unitec_os_app/ui/fv_format.dart';
 import 'package:unitec_os_app/widgets/barcode_scan_page.dart';
-import 'package:unitec_os_app/widgets/produto_foto_image.dart';
+import 'package:unitec_os_app/widgets/produto_foto_viewer.dart';
 import 'package:unitec_os_app/widgets/produto_list_card.dart';
 
 /// Bottom sheet de seleção de produto (layout Força de Vendas).
@@ -265,7 +265,9 @@ class _SelecionarProdutoSheetState extends State<SelecionarProdutoSheet> {
                             onTap: () => Navigator.pop(context, p),
                             onFotoTap: () => abrirProdutoFoto(
                               context,
+                              productId: p.id,
                               url: fotoUrl,
+                              fotoUrlKey: p.fotoUrl,
                               titulo: p.descricao,
                             ),
                           );

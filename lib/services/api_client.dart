@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:unitec_os_app/config/api_config.dart';
+import 'package:unitec_os_app/diag/app_diag.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 
 class ApiException implements Exception {
@@ -17,6 +18,17 @@ class ApiException implements Exception {
 
   /// Rede, timeout, DNS ou túnel — o ERP não respondeu.
   bool get isOffline => statusCode == null;
+
+  /// ERP respondeu recusando o aparelho (diferente de ERP indisponível).
+  bool get isDeviceBlocked =>
+      code == 'device_not_approved' ||
+      code == 'device_revoked' ||
+      code == 'device_required' ||
+      message.toLowerCase().contains('aguardando autorização') ||
+      message.toLowerCase().contains('aguardando autorizacao') ||
+      message.toLowerCase().contains('aparelho não autorizado') ||
+      message.toLowerCase().contains('aparelho nao autorizado') ||
+      message.toLowerCase().contains('aparelho revogado');
 
   bool get isNotModified => statusCode == 304;
 
@@ -62,14 +74,42 @@ class ApiClient {
 
   final HttpClient _http;
 
+  Never _throwDiag(
+    String method,
+    String path,
+    ApiException e, {
+    Object? cause,
+  }) {
+    AppDiag.erro(
+      operacao: 'api.$method',
+      endpoint: path,
+      http: e.statusCode,
+      code: e.code,
+      message: e.message,
+      error: cause,
+      campos: {
+        'offline': e.isOffline,
+        'auth': e.isAuth,
+      },
+    );
+    throw e;
+  }
+
   Future<Map<String, dynamic>> postJson(
     String path, {
     Map<String, dynamic>? body,
     bool auth = false,
     bool device = true,
+    Duration? timeout,
   }) {
-    return _request('POST', path, body: body, auth: auth, device: device)
-        .then((r) => r.body);
+    return _request(
+      'POST',
+      path,
+      body: body,
+      auth: auth,
+      device: device,
+      timeout: timeout,
+    ).then((r) => r.body);
   }
 
   Future<Map<String, dynamic>> getJson(
@@ -107,6 +147,114 @@ class ApiClient {
     );
   }
 
+  /// Download binário (PDF etc.). Não registra corpo no diagnóstico.
+  Future<Uint8List> getBytes(
+    String path, {
+    bool auth = true,
+    bool device = true,
+    Duration? timeout,
+    Map<String, String>? headers,
+  }) async {
+    final base = ApiConfig.apiBase;
+    final uri = Uri.parse('$base$path');
+    late HttpClientRequest req;
+    try {
+      req = await _http.getUrl(uri);
+    } on SocketException catch (e) {
+      _throwDiag(
+        'GET',
+        path,
+        ApiException(
+          'Sem conexão com o ERP em ${ApiConfig.erpBaseUrl}.\n'
+          '${e.message.isNotEmpty ? e.message : 'Host inacessível'}',
+        ),
+        cause: e,
+      );
+    } on HttpException catch (e) {
+      _throwDiag('GET', path, ApiException('Falha HTTP: ${e.message}'), cause: e);
+    } on HandshakeException catch (e) {
+      _throwDiag(
+        'GET',
+        path,
+        ApiException('Falha TLS/SSL ao conectar em ${ApiConfig.erpBaseUrl}.'),
+        cause: e,
+      );
+    }
+
+    req.headers.set(HttpHeaders.acceptHeader, 'application/pdf, application/json');
+    req.headers.set('X-Requested-With', 'XMLHttpRequest');
+    headers?.forEach((k, v) {
+      if (v.trim().isEmpty) return;
+      req.headers.set(k, v);
+    });
+
+    if (device) {
+      req.headers.set('X-OS-Device', DeviceIdentity.uuid);
+    }
+    if (auth) {
+      final token = AppSession.token;
+      if (token == null || token.isEmpty) {
+        _throwDiag(
+          'GET',
+          path,
+          ApiException('Sessão expirada. Faça login novamente.', statusCode: 401),
+        );
+      }
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+    }
+
+    try {
+      final res = await req.close().timeout(timeout ?? const Duration(seconds: 60));
+      final bytes = await res.fold<List<int>>(
+        <int>[],
+        (prev, chunk) => prev..addAll(chunk),
+      );
+      final data = Uint8List.fromList(bytes);
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        if (data.isEmpty) {
+          _throwDiag(
+            'GET',
+            path,
+            ApiException('PDF vazio retornado pelo ERP.', statusCode: res.statusCode),
+          );
+        }
+        return data;
+      }
+
+      String msg = 'Erro HTTP ${res.statusCode}';
+      try {
+        final decoded = jsonDecode(utf8.decode(data));
+        if (decoded is Map<String, dynamic>) {
+          msg = _extractError(decoded) ?? msg;
+        }
+      } catch (_) {}
+      _throwDiag(
+        'GET',
+        path,
+        ApiException(msg, statusCode: res.statusCode),
+      );
+    } on ApiException {
+      rethrow;
+    } on TimeoutException catch (e) {
+      _throwDiag(
+        'GET',
+        path,
+        ApiException('Tempo esgotado ao falar com ${ApiConfig.erpBaseUrl}.'),
+        cause: e,
+      );
+    } on SocketException catch (e) {
+      _throwDiag(
+        'GET',
+        path,
+        ApiException(
+          'Conexão interrompida com ${ApiConfig.erpBaseUrl}.\n${e.message}',
+        ),
+        cause: e,
+      );
+    }
+  }
+
   Future<Map<String, dynamic>> putJson(
     String path, {
     Map<String, dynamic>? body,
@@ -135,14 +283,24 @@ class ApiClient {
     try {
       req = await _http.postUrl(uri);
     } on SocketException catch (e) {
-      throw ApiException(
-        'Sem conexão com o ERP em ${ApiConfig.erpBaseUrl}.\n'
-        '${e.message.isNotEmpty ? e.message : 'Host inacessível'}',
+      _throwDiag(
+        'POST',
+        path,
+        ApiException(
+          'Sem conexão com o ERP em ${ApiConfig.erpBaseUrl}.\n'
+          '${e.message.isNotEmpty ? e.message : 'Host inacessível'}',
+        ),
+        cause: e,
       );
     } on HttpException catch (e) {
-      throw ApiException('Falha HTTP: ${e.message}');
-    } on HandshakeException {
-      throw ApiException('Falha TLS/SSL ao conectar em ${ApiConfig.erpBaseUrl}.');
+      _throwDiag('POST', path, ApiException('Falha HTTP: ${e.message}'), cause: e);
+    } on HandshakeException catch (e) {
+      _throwDiag(
+        'POST',
+        path,
+        ApiException('Falha TLS/SSL ao conectar em ${ApiConfig.erpBaseUrl}.'),
+        cause: e,
+      );
     }
 
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -158,7 +316,11 @@ class ApiClient {
     if (auth) {
       final token = AppSession.token;
       if (token == null || token.isEmpty) {
-        throw ApiException('Sessão expirada. Faça login novamente.', statusCode: 401);
+        _throwDiag(
+          'POST',
+          path,
+          ApiException('Sessão expirada. Faça login novamente.', statusCode: 401),
+        );
       }
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     }
@@ -198,18 +360,32 @@ class ApiClient {
       }
 
       final msg = _extractError(json) ?? 'Erro HTTP ${res.statusCode}';
-      throw ApiException(
-        msg,
-        statusCode: res.statusCode,
-        code: json['code']?.toString(),
+      _throwDiag(
+        'POST',
+        path,
+        ApiException(
+          msg,
+          statusCode: res.statusCode,
+          code: json['code']?.toString(),
+        ),
       );
     } on ApiException {
       rethrow;
-    } on TimeoutException {
-      throw ApiException('Tempo esgotado ao falar com ${ApiConfig.erpBaseUrl}.');
+    } on TimeoutException catch (e) {
+      _throwDiag(
+        'POST',
+        path,
+        ApiException('Tempo esgotado ao falar com ${ApiConfig.erpBaseUrl}.'),
+        cause: e,
+      );
     } on SocketException catch (e) {
-      throw ApiException(
-        'Conexão interrompida com ${ApiConfig.erpBaseUrl}.\n${e.message}',
+      _throwDiag(
+        'POST',
+        path,
+        ApiException(
+          'Conexão interrompida com ${ApiConfig.erpBaseUrl}.\n${e.message}',
+        ),
+        cause: e,
       );
     }
   }
@@ -235,14 +411,24 @@ class ApiClient {
         _ => await _http.postUrl(uri),
       };
     } on SocketException catch (e) {
-      throw ApiException(
-        'Sem conexão com o ERP em ${ApiConfig.erpBaseUrl}.\n'
-        '${e.message.isNotEmpty ? e.message : 'Host inacessível'}',
+      _throwDiag(
+        method,
+        path,
+        ApiException(
+          'Sem conexão com o ERP em ${ApiConfig.erpBaseUrl}.\n'
+          '${e.message.isNotEmpty ? e.message : 'Host inacessível'}',
+        ),
+        cause: e,
       );
     } on HttpException catch (e) {
-      throw ApiException('Falha HTTP: ${e.message}');
-    } on HandshakeException {
-      throw ApiException('Falha TLS/SSL ao conectar em ${ApiConfig.erpBaseUrl}.');
+      _throwDiag(method, path, ApiException('Falha HTTP: ${e.message}'), cause: e);
+    } on HandshakeException catch (e) {
+      _throwDiag(
+        method,
+        path,
+        ApiException('Falha TLS/SSL ao conectar em ${ApiConfig.erpBaseUrl}.'),
+        cause: e,
+      );
     }
 
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -256,7 +442,11 @@ class ApiClient {
     if (auth) {
       final token = AppSession.token;
       if (token == null || token.isEmpty) {
-        throw ApiException('Sessão expirada. Faça login novamente.', statusCode: 401);
+        _throwDiag(
+          method,
+          path,
+          ApiException('Sessão expirada. Faça login novamente.', statusCode: 401),
+        );
       }
       req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     }
@@ -291,18 +481,32 @@ class ApiClient {
       }
 
       final msg = _extractError(json) ?? 'Erro HTTP ${res.statusCode}';
-      throw ApiException(
-        msg,
-        statusCode: res.statusCode,
-        code: json['code']?.toString(),
+      _throwDiag(
+        method,
+        path,
+        ApiException(
+          msg,
+          statusCode: res.statusCode,
+          code: json['code']?.toString(),
+        ),
       );
     } on ApiException {
       rethrow;
-    } on TimeoutException {
-      throw ApiException('Tempo esgotado ao falar com ${ApiConfig.erpBaseUrl}.');
+    } on TimeoutException catch (e) {
+      _throwDiag(
+        method,
+        path,
+        ApiException('Tempo esgotado ao falar com ${ApiConfig.erpBaseUrl}.'),
+        cause: e,
+      );
     } on SocketException catch (e) {
-      throw ApiException(
-        'Conexão interrompida com ${ApiConfig.erpBaseUrl}.\n${e.message}',
+      _throwDiag(
+        method,
+        path,
+        ApiException(
+          'Conexão interrompida com ${ApiConfig.erpBaseUrl}.\n${e.message}',
+        ),
+        cause: e,
       );
     }
   }

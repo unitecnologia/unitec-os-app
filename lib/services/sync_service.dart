@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/widgets.dart';
@@ -8,6 +9,7 @@ import 'package:unitec_os_app/config/erp_url.dart';
 import 'package:unitec_os_app/services/auth_service.dart';
 import 'package:unitec_os_app/config/device_identity.dart';
 import 'package:unitec_os_app/data/local/app_database.dart';
+import 'package:unitec_os_app/diag/app_diag.dart';
 import 'package:unitec_os_app/models/ordem_servico.dart';
 import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/services/os_create_vinculo.dart';
@@ -38,11 +40,15 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
   static final SyncService instance = SyncService._();
 
   static const _intervaloVerificacao = Duration(seconds: 25);
+  static const _intervaloBackground = Duration(seconds: 30);
 
   final _client = ApiClient();
   final _db = AppDatabase.instance;
   final _auth = AuthService();
+  final _random = Random();
   StreamSubscription<List<ConnectivityResult>>? _sub;
+  Timer? _timerBackground;
+  Future<SyncResult>? _inFlight;
   bool _syncing = false;
   bool _semRede = false;
   bool _verificando = false;
@@ -94,12 +100,42 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       _semRede = false;
     }
     unawaited(verificarErp(forcar: true));
+    _agendarProximoBackground();
+  }
+
+  void _agendarProximoBackground() {
+    _timerBackground?.cancel();
+    final jitter = Duration(milliseconds: _random.nextInt(5000));
+    _timerBackground = Timer(_intervaloBackground + jitter, () async {
+      if (AppSession.isLoggedIn) {
+        if (podeTentarErp) {
+          await sincronizarEmBackground();
+        } else if (!_semRede) {
+          unawaited(verificarErp(forcar: false));
+        }
+      }
+      _agendarProximoBackground();
+    });
+  }
+
+  /// Após login: retoma o ciclo de sync em segundo plano.
+  void aposLogin() {
+    _agendarProximoBackground();
+    if (podeTentarErp) {
+      unawaited(sincronizarEmBackground());
+    } else {
+      unawaited(verificarErp(forcar: true));
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(verificarErp());
+      _agendarProximoBackground();
+    } else if (state == AppLifecycleState.paused) {
+      _timerBackground?.cancel();
+      _timerBackground = null;
     }
   }
 
@@ -141,13 +177,60 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
     final ok = await _auth.ping();
     _verificando = false;
     if (!ok) {
+      AppDiag.erro(
+        operacao: 'sync.ping',
+        endpoint: '/ping',
+        message: 'ERP não respondeu ao ping',
+        campos: {'semRede': _semRede},
+      );
       _definirAlcance(temInternet: !_semRede, apiRespondeu: false);
       return;
     }
 
     marcarErpAlcancavel();
+    // Rede/túnel voltou: revalida autorização do aparelho sem apagar sessão offline.
+    unawaited(_revalidarAparelhoEmBackground());
     if (sincronizarSeOnline && AppSession.isLoggedIn) {
-      await sincronizar();
+      // Segundo plano: UI já lê SQLite; não bloqueia abertura de telas.
+      unawaited(sincronizarEmBackground());
+    }
+  }
+
+  Future<void> _revalidarAparelhoEmBackground() async {
+    if (!AppSession.isLoggedIn && !DeviceIdentity.approvedCached) return;
+    try {
+      final status = await _auth.revalidarAparelho();
+      if (status != null && !status.approved) {
+        // Só invalida quando o ERP confirma — não por queda de rede.
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  void _diagSyncErro(String operacao, Object e, {String? endpoint}) {
+    if (e is ApiException) {
+      AppDiag.erro(
+        operacao: operacao,
+        endpoint: endpoint,
+        http: e.statusCode,
+        code: e.code,
+        message: e.message,
+        campos: {
+          'pending': _pending,
+          'erpEstado': _estado.name,
+        },
+      );
+    } else {
+      AppDiag.erro(
+        operacao: operacao,
+        endpoint: endpoint,
+        message: '$e',
+        error: e,
+        campos: {
+          'pending': _pending,
+          'erpEstado': _estado.name,
+        },
+      );
     }
   }
 
@@ -155,6 +238,11 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
   Future<SyncResult> tentarSincronizar() async {
     if (_semRede) {
       marcarErpInalcancavel();
+      AppDiag.erro(
+        operacao: 'sync.tentar',
+        message: 'Sem internet no aparelho',
+        campos: {'pending': _pending},
+      );
       await refreshPending();
       return SyncResult(
         ok: false,
@@ -168,8 +256,18 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
     return sincronizar();
   }
 
+  /// Dispara sync sem await externo; coalescido via [_inFlight].
+  Future<SyncResult> sincronizarEmBackground({
+    bool pullOrdens = true,
+    bool pullCatalogo = true,
+  }) {
+    return sincronizar(pullOrdens: pullOrdens, pullCatalogo: pullCatalogo);
+  }
+
   void disposeListener() {
     WidgetsBinding.instance.removeObserver(this);
+    _timerBackground?.cancel();
+    _timerBackground = null;
     _sub?.cancel();
     _sub = null;
   }
@@ -179,7 +277,30 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  Future<SyncResult> sincronizar({bool forcePull = true}) async {
+  /// Sync coalescido (padrão FV): chamadas simultâneas compartilham o mesmo Future.
+  /// Ordem: pendências (create→update→mídias→faturar) → OS → catálogo.
+  /// [forcePull] false = só envia fila (compatível com midias/criar OS).
+  Future<SyncResult> sincronizar({
+    bool forcePull = true,
+    bool? pullOrdens,
+    bool? pullCatalogo,
+  }) async {
+    if (_inFlight != null) return _inFlight!;
+    _inFlight = _sincronizarInternal(
+      pullOrdens: pullOrdens ?? forcePull,
+      pullCatalogo: pullCatalogo ?? forcePull,
+    );
+    try {
+      return await _inFlight!;
+    } finally {
+      _inFlight = null;
+    }
+  }
+
+  Future<SyncResult> _sincronizarInternal({
+    required bool pullOrdens,
+    required bool pullCatalogo,
+  }) async {
     if (!AppSession.isLoggedIn) {
       return const SyncResult(ok: false, message: 'Faça login para sincronizar.');
     }
@@ -191,9 +312,6 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         message: 'Sem conexão com o ERP.',
       );
     }
-    if (_syncing) {
-      return SyncResult(ok: false, pending: _pending, message: 'Sincronização já em andamento.');
-    }
 
     _syncing = true;
     _lastError = null;
@@ -201,13 +319,26 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
 
     var pulled = 0;
     var pushed = 0;
+    var catalogoOk = true;
 
     try {
+      // 1) Envio das pendências — ordem preservada (create → update → mídias → fatura).
       pushed = await _pushQueue();
-      if (forcePull && !await _temCriacaoPendente()) {
+      await refreshPending();
+      notifyListeners();
+
+      // 2) Pull de OS (lista Minhas OS atualiza sem esperar o catálogo).
+      if (pullOrdens && !await _temCriacaoPendente()) {
         pulled = await _pullOrdens();
+        await refreshPending();
+        notifyListeners();
       }
-      final catalogoOk = await _pullCatalogo();
+
+      // 3) Catálogo em fase separada (não atrasa a lista de OS).
+      if (pullCatalogo) {
+        catalogoOk = await _pullCatalogo();
+      }
+
       await refreshPending();
       _lastSyncAt = DateTime.now();
       _syncing = false;
@@ -220,12 +351,15 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         pulled: pulled,
         pushed: pushed,
         pending: _pending,
-        message: catalogoOk
-            ? '$base Catálogo atualizado.'
-            : '$base Catálogo não baixou — tente sync de novo.',
+        message: !pullCatalogo
+            ? base
+            : (catalogoOk
+                ? '$base Catálogo atualizado.'
+                : '$base Catálogo não baixou — tente sync de novo.'),
       );
     } on ApiException catch (e) {
       if (e.isOffline) marcarErpInalcancavel();
+      _diagSyncErro('sync.geral', e);
       _lastError = e.message;
       await refreshPending();
       _syncing = false;
@@ -238,6 +372,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         message: e.message,
       );
     } catch (e) {
+      _diagSyncErro('sync.geral', e);
       _lastError = '$e';
       await refreshPending();
       _syncing = false;
@@ -370,9 +505,11 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       return true;
     } on ApiException catch (e) {
       if (e.isOffline) marcarErpInalcancavel();
+      _diagSyncErro('sync.catalogo', e, endpoint: '/sync/pull');
       _lastError = e.message;
       return false;
     } catch (e) {
+      _diagSyncErro('sync.catalogo', e, endpoint: '/sync/pull');
       _lastError = '$e';
       return false;
     } finally {
@@ -423,10 +560,13 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         final local = await _db.getByKey('l:$localUuid');
         if (local?.id == null) continue;
         await _db.removeQueueItem(id);
+        // Número oficial já gravado em vincularServidor; tira "Não enviada"/pendência.
+        await _db.reconciliarPendingSync(localUuid);
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
         if (e.isOffline) marcarErpInalcancavel();
+        _diagSyncErro('sync.os.create', e, endpoint: '/ordens');
         _lastError = e.message;
         break;
       }
@@ -489,6 +629,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         final enviou = await _enviarUpdate(localUuid, map, incluirFinalizar: false);
         if (!enviou) continue;
         await _db.removeQueueItem(id);
+        await _db.reconciliarPendingSync(localUuid);
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
@@ -498,6 +639,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
           continue;
         }
         if (e.isOffline) marcarErpInalcancavel();
+        _diagSyncErro('sync.os.update', e, endpoint: '/ordens/{id}');
         _lastError = e.message;
         break;
       }
@@ -526,15 +668,24 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         final enviou = await _enviarMidia(localUuid, tipo, map);
         if (!enviou) continue;
         await _db.removeQueueItem(id);
+        await _db.reconciliarPendingSync(localUuid);
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
         if (e.isOsBloqueada) {
           await _db.removeQueueItem(id);
+          await _db.reconciliarPendingSync(localUuid);
           _lastError = e.message;
           continue;
         }
         if (e.isOffline) marcarErpInalcancavel();
+        _diagSyncErro(
+          tipo == 'assinatura' ? 'sync.midia.assinatura' : 'sync.midia.foto',
+          e,
+          endpoint: tipo == 'assinatura'
+              ? '/ordens/{id}/assinatura'
+              : '/ordens/{id}/fotos',
+        );
         _lastError = e.message;
         break;
       }
@@ -564,6 +715,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
         final enviou = await _enviarUpdate(localUuid, map, incluirFinalizar: true);
         if (!enviou) continue;
         await _db.removeQueueItem(id);
+        await _db.reconciliarPendingSync(localUuid);
         done++;
       } on ApiException catch (e) {
         if (e.isAuth) rethrow;
@@ -572,6 +724,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
           continue;
         }
         if (e.isOffline) marcarErpInalcancavel();
+        _diagSyncErro('sync.os.faturar', e, endpoint: '/ordens/{id}');
         _lastError = e.message;
         break;
       }

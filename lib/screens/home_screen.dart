@@ -166,13 +166,15 @@ class _HomeScreenState extends State<HomeScreen> {
         'Clientes',
         Icons.people_alt_rounded,
         const Color(0xFF0D9488),
-        onTap: () => _abrir(const ConsultaCatalogoScreen(tipo: ConsultaTipo.clientes)),
+        onTap: () =>
+            _abrir(const ConsultaCatalogoScreen(tipo: ConsultaTipo.clientes)),
       ),
       _MenuItem(
         'Produtos /\nConsulta',
         Icons.inventory_2_rounded,
         const Color(0xFF2563EB),
-        onTap: () => _abrir(const ConsultaCatalogoScreen(tipo: ConsultaTipo.produtos)),
+        onTap: () =>
+            _abrir(const ConsultaCatalogoScreen(tipo: ConsultaTipo.produtos)),
       ),
       _MenuItem(
         'Sincronizar',
@@ -526,7 +528,7 @@ class _SyncCard extends StatelessWidget {
         final lastTxt = last == null
             ? '—'
             : '${last.hour.toString().padLeft(2, '0')}:'
-                '${last.minute.toString().padLeft(2, '0')}';
+                  '${last.minute.toString().padLeft(2, '0')}';
         final subtitle = extra == null || extra.isEmpty
             ? 'Última sincronização: $lastTxt'
             : 'Última sincronização: $lastTxt\n$extra';
@@ -534,7 +536,10 @@ class _SyncCard extends StatelessWidget {
         return DecoratedBox(
           decoration: FvBrand.surfaceCard(radius: 14),
           child: ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 14,
+              vertical: 2,
+            ),
             leading: Container(
               width: 40,
               height: 40,

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:unitec_os_app/auth/auth_diag.dart';
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/app_version.dart';
+import 'package:unitec_os_app/diag/app_diag.dart';
 import 'package:unitec_os_app/screens/detalhe_os_screen.dart';
 import 'package:unitec_os_app/screens/home_screen.dart';
 import 'package:unitec_os_app/screens/login_screen.dart';
@@ -35,7 +37,11 @@ Future<void> main() async {
 
   await DeviceIdentity.ensureReady();
   await ApiConfig.loadSavedUrl();
+  await AppDiag.init();
   await AppSession.load();
+  // Padrão FV: NÃO promove cachedToken → sessão no boot.
+  // Fechar/reabrir com token ativo → Home; após Sair (token limpo) → Login.
+  await AuthDiag.snapshot('boot');
   await AppVersion.load();
   await SyncService.instance.start();
   runApp(const UnitecOsApp());
@@ -82,7 +88,8 @@ class _UnitecOsAppState extends State<UnitecOsApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final initial = AppSession.isLoggedIn && AppSession.manterConectado
+    // Padrão FV `_Root`: Home só com sessão ativa (token); Manter não bypassa login.
+    final initial = AppSession.isLoggedIn && DeviceIdentity.approvedCached
         ? HomeScreen.route
         : LoginScreen.route;
 

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
+import 'package:unitec_os_app/diag/app_diag.dart';
 import 'package:unitec_os_app/models/cliente_resumo.dart';
 import 'package:unitec_os_app/models/ordem_servico.dart';
 import 'package:unitec_os_app/models/peca_os.dart';
@@ -20,46 +21,54 @@ class AppDatabase {
     if (_db != null) return _db!;
     final dir = await getApplicationDocumentsDirectory();
     final path = p.join(dir.path, 'unitec_os.db');
-    _db = await openDatabase(
-      path,
-      version: 8,
-      onCreate: (db, version) async {
-        await _createOrdens(db);
-        await _createSyncQueue(db);
-        await _createCatalogo(db);
-      },
-      onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 2) {
-          await _ensureColumn(db, 'ordens', 'servicos_json', 'TEXT');
-        }
-        if (oldVersion < 3) {
-          await _ensureColumn(db, 'ordens', 'numero_offline', 'TEXT');
-        }
-        if (oldVersion < 4) {
-          await _ensureColumn(db, 'ordens', 'servico_realizado', 'TEXT');
-        }
-        if (oldVersion < 5) {
+    try {
+      _db = await openDatabase(
+        path,
+        version: 9,
+        onCreate: (db, version) async {
+          await _createOrdens(db);
+          await _createSyncQueue(db);
           await _createCatalogo(db);
-        }
-        if (oldVersion < 6) {
-          await _ensureColumn(db, 'ordens', 'modelo', 'TEXT');
-          await _ensureColumn(db, 'ordens', 'ano', 'TEXT');
-          await _ensureColumn(db, 'ordens', 'numero_serie', 'TEXT');
-          await _ensureColumn(db, 'ordens', 'placa', 'TEXT');
-          await _ensureColumn(db, 'ordens', 'km', 'INTEGER');
-          await _ensureColumn(db, 'ordens', 'cor', 'TEXT');
-          await _ensureColumn(db, 'ordens', 'chassi', 'TEXT');
-          await _ensureColumn(db, 'ordens', 'descricao2', 'TEXT');
-        }
-        if (oldVersion < 7) {
-          await _ensureColumn(db, 'ordens', 'vl_desc_pecas', 'REAL NOT NULL DEFAULT 0');
-          await _ensureColumn(db, 'ordens', 'vl_desc_servicos', 'REAL NOT NULL DEFAULT 0');
-        }
-        if (oldVersion < 8) {
-          await _ensureColumn(db, 'ordens', 'cliente_id', 'INTEGER');
-        }
-      },
-    );
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            await _ensureColumn(db, 'ordens', 'servicos_json', 'TEXT');
+          }
+          if (oldVersion < 3) {
+            await _ensureColumn(db, 'ordens', 'numero_offline', 'TEXT');
+          }
+          if (oldVersion < 4) {
+            await _ensureColumn(db, 'ordens', 'servico_realizado', 'TEXT');
+          }
+          if (oldVersion < 5) {
+            await _createCatalogo(db);
+          }
+          if (oldVersion < 6) {
+            await _ensureColumn(db, 'ordens', 'modelo', 'TEXT');
+            await _ensureColumn(db, 'ordens', 'ano', 'TEXT');
+            await _ensureColumn(db, 'ordens', 'numero_serie', 'TEXT');
+            await _ensureColumn(db, 'ordens', 'placa', 'TEXT');
+            await _ensureColumn(db, 'ordens', 'km', 'INTEGER');
+            await _ensureColumn(db, 'ordens', 'cor', 'TEXT');
+            await _ensureColumn(db, 'ordens', 'chassi', 'TEXT');
+            await _ensureColumn(db, 'ordens', 'descricao2', 'TEXT');
+          }
+          if (oldVersion < 7) {
+            await _ensureColumn(db, 'ordens', 'vl_desc_pecas', 'REAL NOT NULL DEFAULT 0');
+            await _ensureColumn(db, 'ordens', 'vl_desc_servicos', 'REAL NOT NULL DEFAULT 0');
+          }
+          if (oldVersion < 8) {
+            await _ensureColumn(db, 'ordens', 'cliente_id', 'INTEGER');
+          }
+          if (oldVersion < 9) {
+            await _upgradeOrdensV9(db);
+          }
+        },
+      );
+    } catch (e) {
+      AppDiag.erro(operacao: 'sqlite.open', message: '$e', error: e);
+      rethrow;
+    }
     return _db!;
   }
 
@@ -96,11 +105,95 @@ class AppDatabase {
         vl_desc_servicos REAL NOT NULL DEFAULT 0,
         dirty INTEGER NOT NULL DEFAULT 0,
         pending_sync INTEGER NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        data_dia TEXT,
+        data_md TEXT
       )
     ''');
-    await db.execute('CREATE INDEX idx_ordens_server ON ordens(server_id)');
+    await _createOrdensIndexes(db);
   }
+
+  Future<void> _createOrdensIndexes(Database db) async {
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ordens_server ON ordens(server_id)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ordens_status ON ordens(status)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ordens_data_dia ON ordens(data_dia)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ordens_data_md ON ordens(data_md)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ordens_pending ON ordens(pending_sync)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ordens_updated ON ordens(updated_at)',
+    );
+  }
+
+  Future<void> _upgradeOrdensV9(Database db) async {
+    await _ensureColumn(db, 'ordens', 'data_dia', 'TEXT');
+    await _ensureColumn(db, 'ordens', 'data_md', 'TEXT');
+    await _createOrdensIndexes(db);
+    final rows = await db.query('ordens', columns: ['local_uuid', 'data_hora']);
+    final batch = db.batch();
+    for (final row in rows) {
+      final keys = dataKeysFromDataHora('${row['data_hora'] ?? ''}');
+      batch.update(
+        'ordens',
+        {'data_dia': keys.dia, 'data_md': keys.md},
+        where: 'local_uuid = ?',
+        whereArgs: [row['local_uuid']],
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  /// Chaves de filtro por dia a partir de `data_hora` (dd/MM, dd/MM/yyyy ou ISO).
+  static ({String? dia, String? md}) dataKeysFromDataHora(String dataHora) {
+    final raw = dataHora.trim();
+    if (raw.isEmpty) return (dia: null, md: null);
+
+    final iso = DateTime.tryParse(raw);
+    if (iso != null) {
+      final dia =
+          '${iso.year.toString().padLeft(4, '0')}-${iso.month.toString().padLeft(2, '0')}-${iso.day.toString().padLeft(2, '0')}';
+      final md =
+          '${iso.month.toString().padLeft(2, '0')}-${iso.day.toString().padLeft(2, '0')}';
+      return (dia: dia, md: md);
+    }
+
+    final partesEspaco = raw.split(RegExp(r'\s+'));
+    if (partesEspaco.isEmpty) return (dia: null, md: null);
+    final parteData = partesEspaco.first;
+    final partes = parteData.split('/');
+    if (partes.length < 2 || partes.length > 3) return (dia: null, md: null);
+
+    final d = int.tryParse(partes[0]);
+    final m = int.tryParse(partes[1]);
+    if (d == null || m == null || d < 1 || d > 31 || m < 1 || m > 12) {
+      return (dia: null, md: null);
+    }
+    final md =
+        '${m.toString().padLeft(2, '0')}-${d.toString().padLeft(2, '0')}';
+    if (partes.length == 3) {
+      final y = int.tryParse(partes[2]);
+      if (y == null || y < 2000) return (dia: null, md: md);
+      final dia =
+          '${y.toString().padLeft(4, '0')}-${m.toString().padLeft(2, '0')}-${d.toString().padLeft(2, '0')}';
+      return (dia: dia, md: md);
+    }
+    return (dia: null, md: md);
+  }
+
+  static String dataDiaIso(DateTime dia) =>
+      '${dia.year.toString().padLeft(4, '0')}-${dia.month.toString().padLeft(2, '0')}-${dia.day.toString().padLeft(2, '0')}';
+
+  static String dataMdIso(DateTime dia) =>
+      '${dia.month.toString().padLeft(2, '0')}-${dia.day.toString().padLeft(2, '0')}';
 
   Future<void> _createSyncQueue(Database db) async {
     await db.execute('''
@@ -387,6 +480,7 @@ class AppDatabase {
     return ClienteResumo(
       id: row['id'] is int ? row['id'] as int : int.parse('${row['id']}'),
       nome: '${row['nome'] ?? ''}',
+      fantasia: '${row['fantasia'] ?? ''}',
       telefone: '${row['telefone'] ?? ''}',
       email: '${row['email'] ?? ''}',
       cpfCnpj: '${row['cpf_cnpj'] ?? ''}',
@@ -492,7 +586,18 @@ descricao COLLATE NOCASE''';
     }
 
     final eq = equipamento.trim();
-    if (eq.isNotEmpty) {
+    final pl = placa.trim().toUpperCase().replaceAll(RegExp(r'[\s\-]'), '');
+    if (eq.isNotEmpty && pl.isEmpty) {
+      // Busca unificada: descrição, modelo, série, complemento ou placa parcial.
+      final like = '%$eq%';
+      final placaLike =
+          '%${eq.toUpperCase().replaceAll(RegExp(r'[\s\-]'), '')}%';
+      where.write(
+        " AND (equipamento LIKE ? OR modelo LIKE ? OR numero_serie LIKE ? "
+        "OR descricao2 LIKE ? OR REPLACE(REPLACE(UPPER(IFNULL(placa,'')), '-', ''), ' ', '') LIKE ?)",
+      );
+      args.addAll([like, like, like, like, placaLike]);
+    } else if (eq.isNotEmpty) {
       final like = '%$eq%';
       where.write(
         ' AND (equipamento LIKE ? OR modelo LIKE ? OR numero_serie LIKE ? OR descricao2 LIKE ?)',
@@ -500,12 +605,11 @@ descricao COLLATE NOCASE''';
       args.addAll([like, like, like, like]);
     }
 
-    final pl = placa.trim().toUpperCase().replaceAll(RegExp(r'[\s\-]'), '');
     if (pl.isNotEmpty) {
       where.write(
-        " AND REPLACE(REPLACE(UPPER(IFNULL(placa,'')), '-', ''), ' ', '') = ?",
+        " AND REPLACE(REPLACE(UPPER(IFNULL(placa,'')), '-', ''), ' ', '') LIKE ?",
       );
-      args.add(pl);
+      args.add('%$pl%');
     }
 
     if (excluirId != null && excluirId > 0) {
@@ -544,6 +648,101 @@ descricao COLLATE NOCASE''';
   Future<List<OrdemServico>> listOrdens() async {
     final rows = await (await db).query('ordens', orderBy: 'updated_at DESC');
     return rows.map(_fromRow).toList();
+  }
+
+  static const _colsLista = [
+    'local_uuid',
+    'server_id',
+    'numero',
+    'numero_offline',
+    'cliente_id',
+    'cliente',
+    'telefone',
+    'endereco',
+    'equipamento',
+    'modelo',
+    'ano',
+    'numero_serie',
+    'placa',
+    'km',
+    'cor',
+    'chassi',
+    'descricao2',
+    'problema',
+    'status',
+    'data_hora',
+    'tecnico',
+    'servico_realizado',
+    'observacoes',
+    'hora_inicio',
+    'vl_desc_pecas',
+    'vl_desc_servicos',
+    'dirty',
+    'pending_sync',
+  ];
+
+  /// Lista filtrada no SQLite (dia + status opcional), sem carregar o histórico inteiro.
+  Future<List<OrdemServico>> listOrdensFiltradas({
+    required DateTime dia,
+    String? status,
+    int limit = 100,
+    int offset = 0,
+    bool leve = true,
+  }) async {
+    final dataDia = dataDiaIso(dia);
+    final dataMd = dataMdIso(dia);
+    final where = StringBuffer('(data_dia = ? OR (data_dia IS NULL AND data_md = ?))');
+    final args = <Object?>[dataDia, dataMd];
+    if (status != null && status.isNotEmpty && status != 'Todas') {
+      where.write(' AND status = ?');
+      args.add(status);
+    }
+    final rows = await (await db).query(
+      'ordens',
+      columns: leve ? _colsLista : null,
+      where: where.toString(),
+      whereArgs: args,
+      orderBy: 'updated_at DESC',
+      limit: limit,
+      offset: offset,
+    );
+    return rows.map(leve ? _fromRowLista : _fromRow).toList();
+  }
+
+  /// Contagens por status no dia (só o necessário para os cards).
+  Future<Map<String, int>> contarStatusNoDia(DateTime dia) async {
+    final dataDia = dataDiaIso(dia);
+    final dataMd = dataMdIso(dia);
+    final rows = await (await db).rawQuery(
+      '''
+      SELECT status, COUNT(*) AS c
+      FROM ordens
+      WHERE data_dia = ? OR (data_dia IS NULL AND data_md = ?)
+      GROUP BY status
+      ''',
+      [dataDia, dataMd],
+    );
+    final map = <String, int>{};
+    for (final row in rows) {
+      map['${row['status'] ?? ''}'] = (row['c'] as int?) ?? 0;
+    }
+    return map;
+  }
+
+  Future<int> contarOrdensNoDia(DateTime dia, {String? status}) async {
+    final dataDia = dataDiaIso(dia);
+    final dataMd = dataMdIso(dia);
+    final where = StringBuffer('(data_dia = ? OR (data_dia IS NULL AND data_md = ?))');
+    final args = <Object?>[dataDia, dataMd];
+    if (status != null && status.isNotEmpty && status != 'Todas') {
+      where.write(' AND status = ?');
+      args.add(status);
+    }
+    final rows = await (await db).rawQuery(
+      'SELECT COUNT(*) AS c FROM ordens WHERE ${where.toString()}',
+      args,
+    );
+    return (rows.first['c'] as int?) ?? 0;
   }
 
   Future<OrdemServico?> getByKey(String key) async {
@@ -705,6 +904,31 @@ descricao COLLATE NOCASE''';
         dirty: false,
         pendingSync: false,
       ),
+    );
+  }
+
+  /// Alinha `pending_sync` com a fila real da OS (após create/update/mídia).
+  /// Com fila vazia, remove o indicador sem apagar a linha nem duplicar.
+  Future<void> reconciliarPendingSync(String localUuid) async {
+    if (localUuid.isEmpty) return;
+    final database = await db;
+    final fila = await database.query(
+      'sync_queue',
+      columns: ['id'],
+      where: 'local_uuid = ?',
+      whereArgs: [localUuid],
+      limit: 1,
+    );
+    final pending = fila.isNotEmpty;
+    await database.update(
+      'ordens',
+      {
+        'pending_sync': pending ? 1 : 0,
+        if (!pending) 'dirty': 0,
+        'updated_at': DateTime.now().toIso8601String(),
+      },
+      where: 'local_uuid = ?',
+      whereArgs: [localUuid],
     );
   }
 
@@ -910,6 +1134,7 @@ descricao COLLATE NOCASE''';
   }
 
   Map<String, Object?> _toRow(OrdemServico os) {
+    final keys = dataKeysFromDataHora(os.dataHora);
     return {
       'local_uuid': os.localUuid ?? newLocalUuid(),
       'server_id': os.id,
@@ -942,6 +1167,45 @@ descricao COLLATE NOCASE''';
       'dirty': os.dirty ? 1 : 0,
       'pending_sync': os.pendingSync ? 1 : 0,
       'updated_at': DateTime.now().toIso8601String(),
+      'data_dia': keys.dia,
+      'data_md': keys.md,
     };
+  }
+
+  /// Linha leve para cards da lista — sem parse de peças/serviços.
+  OrdemServico _fromRowLista(Map<String, Object?> row) {
+    return OrdemServico(
+      id: row['server_id'] as int?,
+      localUuid: '${row['local_uuid']}',
+      numero: '${row['numero'] ?? ''}',
+      numeroOffline: row['numero_offline']?.toString(),
+      clienteId: row['cliente_id'] as int?,
+      cliente: '${row['cliente'] ?? ''}',
+      telefone: '${row['telefone'] ?? ''}',
+      endereco: '${row['endereco'] ?? ''}',
+      equipamento: '${row['equipamento'] ?? ''}',
+      modelo: '${row['modelo'] ?? ''}',
+      ano: '${row['ano'] ?? ''}',
+      numeroSerie: '${row['numero_serie'] ?? ''}',
+      placa: '${row['placa'] ?? ''}',
+      km: row['km'] is int ? row['km'] as int : int.tryParse('${row['km'] ?? ''}'),
+      cor: '${row['cor'] ?? ''}',
+      chassi: '${row['chassi'] ?? ''}',
+      descricao2: '${row['descricao2'] ?? ''}',
+      problema: '${row['problema'] ?? ''}',
+      status: '${row['status'] ?? ''}',
+      dataHora: '${row['data_hora'] ?? ''}',
+      tecnico: '${row['tecnico'] ?? ''}',
+      servico: '${row['equipamento'] ?? ''}',
+      servicoRealizado: '${row['servico_realizado'] ?? ''}',
+      observacao: '${row['observacoes'] ?? ''}',
+      pecas: const [],
+      servicos: const [],
+      horaInicio: row['hora_inicio']?.toString(),
+      vlDescPecas: _toDouble(row['vl_desc_pecas']),
+      vlDescServicos: _toDouble(row['vl_desc_servicos']),
+      dirty: (row['dirty'] as int? ?? 0) == 1,
+      pendingSync: (row['pending_sync'] as int? ?? 0) == 1,
+    );
   }
 }

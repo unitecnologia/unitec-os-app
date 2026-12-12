@@ -38,9 +38,11 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Correcao UTF-8 na tela de login (Usuario, Versao e demais acentos)
-- Layout e regras de negocio preservados
-- Canal proprio deste repositorio
+- Login: area rolavel com teclado aberto (Entrar / Entrar offline nunca encobertos)
+- Login: Atualizar ao lado da engrenagem; atalho de Log de diagnostico removido
+- Home: botao Configuracoes removido (Sair ao lado de Sincronizar)
+- Atendimento da OS: validacao do Enviar faturamento com aviso na secao, rolagem automatica ate a primeira pendencia e destaque temporario (aviso some ao corrigir)
+- Consulta de veiculo pela placa, foto do produto ampliada, menu de documentos da OS e auth offline/sync homologados preservados
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 
 Write-Host "==> Publicando release $tag"

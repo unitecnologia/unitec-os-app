@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:android_id/android_id.dart';
@@ -6,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
+import 'package:unitec_os_app/auth/auth_diag_buffer.dart';
 
 /// ID estável do aparelho — validar 1x no ERP e pronto.
 ///
@@ -16,11 +18,14 @@ import 'package:uuid/uuid.dart';
 class DeviceIdentity {
   static const _prefsUuidKey = 'unitec_os_device_uuid_v2';
   static const _prefsApprovedKey = 'unitec_os_device_approved';
+  static const _prefsPairingKey = 'unitec_os_device_pairing';
+  static const _prefsEmpresasKey = 'unitec_os_empresas_cache';
   static const _fileName = 'unitec_os_device_id.txt';
 
   static String? _uuid;
   static bool _ready = false;
   static bool approvedCached = false;
+  static String? pairingCodeCached;
   static Future<void>? _loading;
 
   static Future<void> ensureReady() async {
@@ -34,16 +39,41 @@ class DeviceIdentity {
   }
 
   static Future<void> _load() async {
-    String? saved = await _androidStableId();
-    saved ??= await _readStickyExternal();
-
     final prefs = await SharedPreferences.getInstance();
-    saved ??= prefs.getString(_prefsUuidKey)?.trim();
-    saved ??= await _readInternalFile();
+    final prefsUuid = prefs.getString(_prefsUuidKey)?.trim();
+    final androidId = await _androidStableId();
+    final sticky = await _readStickyExternal();
+    final internal = await _readInternalFile();
 
-    if (saved == null || saved.isEmpty) {
+    // Prefere UUID já persistido (salt do verificador de senha offline).
+    // Só cai para ANDROID_ID/sticky se ainda não houver identidade salva.
+    String fonte;
+    String? saved = prefsUuid;
+    if (saved != null && saved.isNotEmpty) {
+      fonte = 'prefs';
+    } else if (androidId != null && androidId.isNotEmpty) {
+      saved = androidId;
+      fonte = 'android_id';
+    } else if (sticky != null && sticky.isNotEmpty) {
+      saved = sticky;
+      fonte = 'sticky';
+    } else if (internal != null && internal.isNotEmpty) {
+      saved = internal;
+      fonte = 'internal';
+    } else {
       saved = 'gen-${const Uuid().v4()}';
+      fonte = 'gerado';
     }
+
+    final divergiuDePrefs = prefsUuid != null &&
+        prefsUuid.isNotEmpty &&
+        prefsUuid != saved;
+    AuthDiagBuffer.add(
+      '[unitec_os_auth] deviceIdentity.load | fonte=$fonte uuidLen=${saved.length} '
+      'tinhaPrefs=${prefsUuid != null && prefsUuid.isNotEmpty} '
+      'divergiuDePrefs=$divergiuDePrefs '
+      'approved=${prefs.getBool(_prefsApprovedKey) ?? false}',
+    );
 
     await prefs.setString(_prefsUuidKey, saved);
     await _writeInternalFile(saved);
@@ -51,6 +81,7 @@ class DeviceIdentity {
 
     _uuid = saved;
     approvedCached = prefs.getBool(_prefsApprovedKey) ?? false;
+    pairingCodeCached = prefs.getString(_prefsPairingKey);
     _ready = true;
   }
 
@@ -139,6 +170,39 @@ class DeviceIdentity {
     approvedCached = value;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_prefsApprovedKey, value);
+  }
+
+  static Future<void> setPairingCode(String? code) async {
+    final clean = (code ?? '').trim();
+    pairingCodeCached = clean.isEmpty ? null : clean;
+    final prefs = await SharedPreferences.getInstance();
+    if (pairingCodeCached == null) {
+      await prefs.remove(_prefsPairingKey);
+    } else {
+      await prefs.setString(_prefsPairingKey, pairingCodeCached!);
+    }
+  }
+
+  /// Cache das empresas (login offline com aparelho já autorizado).
+  static Future<void> cacheEmpresas(List<Map<String, dynamic>> empresas) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefsEmpresasKey, jsonEncode(empresas));
+  }
+
+  static Future<List<Map<String, dynamic>>> empresasEmCache() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_prefsEmpresasKey);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return [];
+      return decoded
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    } catch (_) {
+      return [];
+    }
   }
 
   static Future<String?> _readInternalFile() async {

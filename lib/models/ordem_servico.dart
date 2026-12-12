@@ -80,7 +80,19 @@ class OrdemServico {
   String get key => id != null ? 's:$id' : 'l:${localUuid ?? numero}';
 
   /// Depois do vínculo com o ERP, [numero] já é o `numero_os` oficial.
-  String get numeroExibicao => numero;
+  /// Offline ainda sem vínculo: mostra o provisório OFF-xxxx.
+  String get numeroExibicao {
+    final atual = numero.trim();
+    if (atual.isNotEmpty) return atual;
+    final off = (numeroOffline ?? '').trim();
+    return off.isNotEmpty ? off : atual;
+  }
+
+  /// Ainda não existe no ERP (sem `server_id`).
+  bool get naoEnviada => id == null;
+
+  /// Já existe no ERP, mas há alterações locais na fila.
+  bool get sincronizacaoPendente => id != null && pendingSync;
 
   OrdemServico copyWith({
     int? id,

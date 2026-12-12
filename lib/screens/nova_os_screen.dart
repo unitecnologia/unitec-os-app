@@ -2,10 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:unitec_os_app/models/ordem_servico.dart';
 import 'package:unitec_os_app/screens/detalhe_os_screen.dart';
 import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/services/os_service.dart';
+import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
+import 'package:unitec_os_app/utils/placa_veiculo.dart';
 
 class NovaOsScreen extends StatefulWidget {
   const NovaOsScreen({super.key});
@@ -18,6 +21,8 @@ class NovaOsScreen extends StatefulWidget {
 
 class _NovaOsScreenState extends State<NovaOsScreen> {
   final _osService = OsService();
+
+  final _buscaCliente = TextEditingController();
   final _cliente = TextEditingController();
   final _fantasia = TextEditingController();
   final _cpfCnpj = TextEditingController();
@@ -29,6 +34,8 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
   final _bairro = TextEditingController();
   final _cidade = TextEditingController();
   final _uf = TextEditingController();
+
+  final _buscaEquipamento = TextEditingController();
   final _equipamento = TextEditingController();
   final _modelo = TextEditingController();
   final _ano = TextEditingController();
@@ -40,38 +47,53 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
   final _descricao2 = TextEditingController();
   final _problema = TextEditingController();
 
-  final _clienteFocus = FocusNode();
+  final _buscaClienteFocus = FocusNode();
   final _cpfCnpjFocus = FocusNode();
   final _cepFocus = FocusNode();
   final _numeroFocus = FocusNode();
+  final _buscaEquipFocus = FocusNode();
+  final _placaFocus = FocusNode();
 
   int? _clienteId;
-  List<ClienteResumo> _sugestoes = [];
-  bool _buscando = false;
+  List<ClienteResumo> _sugestoesCliente = [];
+  List<OrdemServico> _sugestoesEquip = [];
+  bool _buscandoCliente = false;
+  bool _buscandoEquip = false;
   bool _buscandoCnpj = false;
   bool _buscandoCep = false;
+  bool _consultandoPlaca = false;
   bool _salvando = false;
   bool _preenchendoAuto = false;
   bool _enderecoViaCnpj = false;
+  bool _cadastroClienteAberto = false;
+  bool _cadastroEquipAberto = false;
   String? _ultimoCnpjConsultado;
   String? _ultimoCepConsultado;
+  String? _placaResolvida;
   final Set<String> _tocado = {};
-  Timer? _debounce;
+  Timer? _debounceCliente;
+  Timer? _debounceEquip;
 
   @override
   void initState() {
     super.initState();
-    _cliente.addListener(_onClienteChanged);
+    _buscaCliente.addListener(_onBuscaClienteChanged);
+    _buscaEquipamento.addListener(_onBuscaEquipChanged);
     _cpfCnpjFocus.addListener(_onCpfCnpjFocusChanged);
     _cepFocus.addListener(_onCepFocusChanged);
+    _placaFocus.addListener(_onPlacaFocusChanged);
   }
 
   @override
   void dispose() {
-    _debounce?.cancel();
-    _cliente.removeListener(_onClienteChanged);
+    _debounceCliente?.cancel();
+    _debounceEquip?.cancel();
+    _buscaCliente.removeListener(_onBuscaClienteChanged);
+    _buscaEquipamento.removeListener(_onBuscaEquipChanged);
     _cpfCnpjFocus.removeListener(_onCpfCnpjFocusChanged);
     _cepFocus.removeListener(_onCepFocusChanged);
+    _placaFocus.removeListener(_onPlacaFocusChanged);
+    _buscaCliente.dispose();
     _cliente.dispose();
     _fantasia.dispose();
     _cpfCnpj.dispose();
@@ -83,6 +105,7 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     _bairro.dispose();
     _cidade.dispose();
     _uf.dispose();
+    _buscaEquipamento.dispose();
     _equipamento.dispose();
     _modelo.dispose();
     _ano.dispose();
@@ -93,10 +116,12 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     _chassi.dispose();
     _descricao2.dispose();
     _problema.dispose();
-    _clienteFocus.dispose();
+    _buscaClienteFocus.dispose();
     _cpfCnpjFocus.dispose();
     _cepFocus.dispose();
     _numeroFocus.dispose();
+    _buscaEquipFocus.dispose();
+    _placaFocus.dispose();
     super.dispose();
   }
 
@@ -104,7 +129,8 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
 
   bool _semConexao(Object e) {
     if (e is ApiException && e.isOffline) return true;
-    final msg = e is ApiException ? e.message.toLowerCase() : e.toString().toLowerCase();
+    final msg =
+        e is ApiException ? e.message.toLowerCase() : e.toString().toLowerCase();
     return msg.contains('sem conexão') ||
         msg.contains('socket') ||
         msg.contains('host inacess') ||
@@ -130,22 +156,22 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
   void _focarNumero() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _numeroFocus.requestFocus();
+      if (_cadastroClienteAberto) {
+        _numeroFocus.requestFocus();
+      }
     });
   }
 
-  void _onClienteChanged() {
-    if (_clienteId != null) {
-      final selecionado = _sugestoes.where((c) => c.id == _clienteId).toList();
-      if (selecionado.isEmpty ||
-          selecionado.first.nome.toUpperCase() !=
-              _cliente.text.trim().toUpperCase()) {
-        _clienteId = null;
-      }
-    }
+  void _onBuscaClienteChanged() {
+    _debounceCliente?.cancel();
+    _debounceCliente =
+        Timer(const Duration(milliseconds: 350), _buscarClientes);
+  }
 
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 350), _buscarClientes);
+  void _onBuscaEquipChanged() {
+    _debounceEquip?.cancel();
+    _debounceEquip =
+        Timer(const Duration(milliseconds: 350), _buscarEquipamentos);
   }
 
   void _onCpfCnpjFocusChanged() {
@@ -160,26 +186,156 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     }
   }
 
-  Future<void> _buscarClientes() async {
-    final termo = _cliente.text.trim();
-    if (termo.length < 2) {
-      setState(() => _sugestoes = []);
+  void _onPlacaFocusChanged() {
+    if (!_placaFocus.hasFocus) {
+      unawaited(_aoPlacaPronta(somenteLocal: true));
+    }
+  }
+
+  Future<void> _aoPlacaPronta({required bool somenteLocal}) async {
+    final placa = PlacaVeiculo.normalizar(_placa.text);
+    if (!PlacaVeiculo.valida(placa)) {
+      if (placa.isEmpty) _placaResolvida = null;
+      return;
+    }
+    // Blur: só cadastro local (sem crédito). Botão Consultar: local → API.
+    if (somenteLocal && placa == _placaResolvida) return;
+    await _consultarPlaca(placa, somenteLocal: somenteLocal);
+  }
+
+  Future<void> _consultarPlacaPeloBotao() async {
+    final placa = PlacaVeiculo.normalizar(_placa.text);
+    if (!PlacaVeiculo.valida(placa)) {
+      _toast('Informe uma placa válida (ABC1234 ou ABC1D23).');
+      return;
+    }
+    await _consultarPlaca(placa, somenteLocal: false);
+  }
+
+  Future<void> _consultarPlaca(
+    String placa, {
+    required bool somenteLocal,
+    bool forcarExterno = false,
+  }) async {
+    if (_consultandoPlaca) return;
+    if (!SyncService.instance.podeTentarErp) {
+      if (!somenteLocal) {
+        _toast('Sem conexão com o ERP. Preencha o veículo manualmente.');
+      }
       return;
     }
 
-    setState(() => _buscando = true);
+    setState(() => _consultandoPlaca = true);
+    try {
+      final result = await _osService.consultarPlaca(
+        placa,
+        somenteLocal: somenteLocal,
+        forcarExterno: forcarExterno,
+      );
+      if (!mounted) return;
+      if (!result.temDados) {
+        if (!somenteLocal) {
+          _toast(result.message.isNotEmpty
+              ? result.message
+              : 'Veículo não encontrado para esta placa.');
+        }
+        return;
+      }
+      // Placa trocada durante a consulta: descarta (evita misturar veículos).
+      if (PlacaVeiculo.normalizar(_placa.text) != placa) return;
+      _aplicarPreviewPlaca(placa, result.preview);
+      if (!somenteLocal || result.fonte == 'local') {
+        final msg = result.message.trim();
+        if (msg.isNotEmpty) _toast(msg);
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (somenteLocal && (e.isOffline || e.statusCode == 422)) return;
+      _toast(e.message);
+    } catch (_) {
+      if (!mounted || somenteLocal) return;
+      _toast('Não foi possível consultar a placa.');
+    } finally {
+      if (mounted) setState(() => _consultandoPlaca = false);
+    }
+  }
+
+  void _aplicarPreviewPlaca(String placa, Map<String, String> preview) {
+    setState(() {
+      _preenchendoAuto = true;
+      _placaResolvida = placa;
+      _placa.text = placa;
+      _equipamento.clear();
+      _modelo.clear();
+      _ano.clear();
+      _cor.clear();
+      _chassi.clear();
+
+      final descricao = (preview['descricao'] ?? '').trim();
+      final modelo = (preview['modelo'] ?? '').trim();
+      final ano = (preview['ano'] ?? '').trim();
+      final cor = (preview['cor'] ?? '').trim();
+      final chassi = (preview['chassi'] ?? '').trim();
+
+      if (descricao.isNotEmpty) {
+        _equipamento.text = descricao.toUpperCase();
+      }
+      if (modelo.isNotEmpty) _modelo.text = modelo.toUpperCase();
+      if (ano.isNotEmpty) _ano.text = ano;
+      if (cor.isNotEmpty) _cor.text = cor.toUpperCase();
+      if (chassi.isNotEmpty) _chassi.text = chassi.toUpperCase();
+      _cadastroEquipAberto = true;
+      _preenchendoAuto = false;
+    });
+  }
+
+  Future<void> _buscarClientes() async {
+    final termo = _buscaCliente.text.trim();
+    if (termo.length < 2) {
+      setState(() => _sugestoesCliente = []);
+      return;
+    }
+
+    setState(() => _buscandoCliente = true);
     try {
       final lista = await _osService.buscarClientes(termo);
       if (!mounted) return;
       setState(() {
-        _sugestoes = lista;
-        _buscando = false;
+        _sugestoesCliente = lista;
+        _buscandoCliente = false;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        _sugestoes = [];
-        _buscando = false;
+        _sugestoesCliente = [];
+        _buscandoCliente = false;
+      });
+    }
+  }
+
+  Future<void> _buscarEquipamentos() async {
+    final termo = _buscaEquipamento.text.trim();
+    if (termo.length < 2) {
+      setState(() => _sugestoesEquip = []);
+      return;
+    }
+
+    setState(() => _buscandoEquip = true);
+    try {
+      final lista = await _osService.buscarEquipamentos(
+        termo: termo,
+        clienteId: _clienteId,
+      );
+      if (!mounted) return;
+      setState(() {
+        _sugestoesEquip = lista;
+        _buscandoEquip = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _sugestoesEquip = [];
+        _buscandoEquip = false;
       });
     }
   }
@@ -226,7 +382,10 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
 
       setState(() {
         _setAuto(_cliente, 'cliente', razao.toUpperCase());
-        if (razao.isNotEmpty) _clienteId = null;
+        if (razao.isNotEmpty) {
+          _clienteId = null;
+          _buscaCliente.text = razao.toUpperCase();
+        }
         _setAuto(_fantasia, 'fantasia', fantasia.toUpperCase());
         _setAuto(_telefone, 'telefone', fone);
         _setAuto(_email, 'email', email);
@@ -243,7 +402,8 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
             bairro.isNotEmpty ||
             cidade.isNotEmpty ||
             uf.isNotEmpty;
-        _sugestoes = [];
+        _sugestoesCliente = [];
+        _cadastroClienteAberto = true;
         _buscandoCnpj = false;
       });
 
@@ -315,12 +475,13 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
       _preenchendoAuto = true;
       _clienteId = c.id;
       _cliente.text = c.nome;
+      _buscaCliente.text = c.nome;
       if (c.cpfCnpj.isNotEmpty) {
         _cpfCnpj.text = c.cpfCnpj;
         _ultimoCnpjConsultado = _somenteDigitos(c.cpfCnpj);
       }
-      if (c.telefone.isNotEmpty) _telefone.text = c.telefone;
       if (c.email.isNotEmpty) _email.text = c.email;
+      if (c.telefone.isNotEmpty) _telefone.text = c.telefone;
       if (c.cep.isNotEmpty) {
         _cep.text = c.cep;
         _ultimoCepConsultado = _somenteDigitos(c.cep);
@@ -330,23 +491,92 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
       if (c.bairro.isNotEmpty) _bairro.text = c.bairro;
       if (c.cidade.isNotEmpty) _cidade.text = c.cidade;
       if (c.uf.isNotEmpty) _uf.text = c.uf;
-      _sugestoes = [];
+      _sugestoesCliente = [];
       _enderecoViaCnpj = false;
+      _cadastroClienteAberto = false;
       _preenchendoAuto = false;
     });
-    _clienteFocus.unfocus();
+    _buscaClienteFocus.unfocus();
+  }
+
+  void _selecionarEquipamento(OrdemServico os) {
+    setState(() {
+      _preenchendoAuto = true;
+      if (os.equipamento.trim().isNotEmpty) {
+        _equipamento.text = os.equipamento;
+      }
+      if (os.modelo.trim().isNotEmpty) _modelo.text = os.modelo;
+      if (os.ano.trim().isNotEmpty) _ano.text = os.ano;
+      if (os.numeroSerie.trim().isNotEmpty) {
+        _numeroSerie.text = os.numeroSerie;
+      }
+      if (os.placa.trim().isNotEmpty) _placa.text = os.placa;
+      final placaNorm = PlacaVeiculo.normalizar(os.placa);
+      _placaResolvida = PlacaVeiculo.valida(placaNorm) ? placaNorm : null;
+      if (os.km != null) _km.text = '${os.km}';
+      if (os.cor.trim().isNotEmpty) _cor.text = os.cor;
+      if (os.chassi.trim().isNotEmpty) _chassi.text = os.chassi;
+      if (os.descricao2.trim().isNotEmpty) {
+        _descricao2.text = os.descricao2;
+      }
+      final rotulo = [
+        if (os.equipamento.trim().isNotEmpty) os.equipamento.trim(),
+        if (os.modelo.trim().isNotEmpty) os.modelo.trim(),
+        if (os.placa.trim().isNotEmpty) os.placa.trim(),
+      ].join(' · ');
+      _buscaEquipamento.text = rotulo;
+      _sugestoesEquip = [];
+      _cadastroEquipAberto = false;
+      _preenchendoAuto = false;
+    });
+    _buscaEquipFocus.unfocus();
+  }
+
+  void _aoAbrirCadastroCliente(bool aberto) {
+    setState(() {
+      _cadastroClienteAberto = aberto;
+      if (aberto) {
+        // Leva o texto da pesquisa para o campo de razão se ainda vazio.
+        if (_cliente.text.trim().isEmpty &&
+            _buscaCliente.text.trim().isNotEmpty) {
+          _cliente.text = _buscaCliente.text.trim().toUpperCase();
+        }
+        _sugestoesCliente = [];
+      }
+    });
+  }
+
+  void _aoAbrirCadastroEquip(bool aberto) {
+    setState(() {
+      _cadastroEquipAberto = aberto;
+      if (aberto) {
+        if (_equipamento.text.trim().isEmpty &&
+            _buscaEquipamento.text.trim().isNotEmpty) {
+          _equipamento.text = _buscaEquipamento.text.trim().toUpperCase();
+        }
+        _sugestoesEquip = [];
+      }
+    });
   }
 
   Future<void> _salvar() async {
+    // Se o usuário só digitou na busca e não abriu o cadastro, usa a busca.
+    if (_cliente.text.trim().isEmpty && _buscaCliente.text.trim().isNotEmpty) {
+      _cliente.text = _buscaCliente.text.trim();
+    }
+
     final nome = _cliente.text.trim();
     if (nome.isEmpty) {
-      _toast('Informe o cliente.');
+      _toast('Informe ou selecione o cliente.');
       return;
     }
 
     final docDigits = _somenteDigitos(_cpfCnpj.text);
-    if (docDigits.isNotEmpty && docDigits.length != 11 && docDigits.length != 14) {
+    if (docDigits.isNotEmpty &&
+        docDigits.length != 11 &&
+        docDigits.length != 14) {
       _toast('CPF/CNPJ incompleto.');
+      setState(() => _cadastroClienteAberto = true);
       return;
     }
 
@@ -428,6 +658,7 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
       inputFormatters: inputFormatters,
       textCapitalization: textCapitalization,
       textInputAction: textInputAction ?? TextInputAction.next,
+      style: const TextStyle(fontSize: 14),
       onChanged: (v) {
         _marcarTocado(campoKey);
         onChanged?.call(v);
@@ -436,10 +667,104 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
       onSubmitted: (_) => onEditingComplete?.call(),
       decoration: InputDecoration(
         labelText: label,
+        isDense: true,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         counterText: '',
         suffixIcon: suffix,
       ),
     );
+  }
+
+  Widget _gap([double h = 8]) => SizedBox(height: h);
+
+  Widget _expansivel({
+    required String titulo,
+    required bool aberto,
+    required ValueChanged<bool> onChanged,
+    required List<Widget> filhos,
+    String? subtitulo,
+  }) {
+    // Expansível controlado: controllers ficam no State (não perde dados ao recolher).
+    return Material(
+      color: Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(8),
+        side: const BorderSide(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: _salvando ? null : () => onChanged(!aberto),
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          titulo,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                            color: AppTheme.text,
+                          ),
+                        ),
+                        if (subtitulo != null) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitulo,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: AppTheme.muted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  Icon(
+                    aberto
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    color: AppTheme.primaryBlue,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (aberto)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: filhos,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _rotuloEquipSugestao(OrdemServico os) {
+    final partes = <String>[
+      if (os.equipamento.trim().isNotEmpty) os.equipamento.trim(),
+      if (os.modelo.trim().isNotEmpty) os.modelo.trim(),
+    ];
+    return partes.isEmpty ? 'Equipamento' : partes.join(' · ');
+  }
+
+  String _subEquipSugestao(OrdemServico os) {
+    return [
+      if (os.placa.trim().isNotEmpty) 'Placa ${os.placa.trim()}',
+      if (os.numeroSerie.trim().isNotEmpty) 'Série ${os.numeroSerie.trim()}',
+      if (os.ano.trim().isNotEmpty) 'Ano ${os.ano.trim()}',
+      if (os.cliente.trim().isNotEmpty) os.cliente.trim(),
+    ].join(' • ');
   }
 
   @override
@@ -447,49 +772,20 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Nova OS')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
         children: [
-          const Text(
-            'Busque o cliente ou informe o CNPJ para preencher o cadastro automaticamente. '
-            'Se não existir, ao salvar a OS o cliente é cadastrado.',
-            style: TextStyle(color: AppTheme.muted, fontSize: 13),
-          ),
-          const SizedBox(height: 16),
-          _campo(
-            controller: _cpfCnpj,
-            label: 'CPF ou CNPJ',
-            campoKey: 'cpfCnpj',
-            focusNode: _cpfCnpjFocus,
-            keyboardType: TextInputType.number,
-            textInputAction: TextInputAction.done,
-            inputFormatters: [
-              FilteringTextInputFormatter.digitsOnly,
-              LengthLimitingTextInputFormatter(14),
-            ],
-            onEditingComplete: () {
-              _cpfCnpjFocus.unfocus();
-              unawaited(_aoDocumentoPronto());
-            },
-            suffix: _buscandoCnpj
-                ? const Padding(
-                    padding: EdgeInsets.all(12),
-                    child: SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                : const Icon(Icons.badge_outlined),
-          ),
-          const SizedBox(height: 12),
           TextField(
-            controller: _cliente,
-            focusNode: _clienteFocus,
+            controller: _buscaCliente,
+            focusNode: _buscaClienteFocus,
             enabled: !_salvando,
-            onChanged: (_) => _marcarTocado('cliente'),
+            style: const TextStyle(fontSize: 14),
             decoration: InputDecoration(
-              labelText: 'Razão Social / Cliente',
-              suffixIcon: _buscando
+              labelText: 'Pesquisar cliente',
+              hintText: 'Nome, fantasia ou documento',
+              isDense: true,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              suffixIcon: _buscandoCliente
                   ? const Padding(
                       padding: EdgeInsets.all(12),
                       child: SizedBox(
@@ -498,20 +794,25 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
                     )
-                  : const Icon(Icons.search),
+                  : const Icon(Icons.search, size: 20),
             ),
             textCapitalization: TextCapitalization.characters,
           ),
-          if (_sugestoes.isNotEmpty) ...[
-            const SizedBox(height: 6),
+          if (_sugestoesCliente.isNotEmpty) ...[
+            _gap(6),
             Card(
+              margin: EdgeInsets.zero,
               child: Column(
-                children: _sugestoes.map((c) {
+                children: _sugestoesCliente.take(8).map((c) {
                   return ListTile(
                     dense: true,
+                    visualDensity: VisualDensity.compact,
                     title: Text(
                       c.nome,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
+                      ),
                     ),
                     subtitle: Text(
                       [
@@ -521,6 +822,7 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
                       ].join(' • '),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11),
                     ),
                     onTap: () => _selecionarCliente(c),
                   );
@@ -528,242 +830,395 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
               ),
             ),
           ],
-          const SizedBox(height: 12),
-          _campo(
-            controller: _fantasia,
-            label: 'Nome Fantasia',
-            campoKey: 'fantasia',
-            textCapitalization: TextCapitalization.characters,
-          ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _telefone,
-            label: 'Telefone',
-            campoKey: 'telefone',
-            keyboardType: TextInputType.phone,
-          ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _email,
-            label: 'E-mail',
-            campoKey: 'email',
-            keyboardType: TextInputType.emailAddress,
-          ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _cep,
-            label: 'CEP',
-            campoKey: 'cep',
-            focusNode: _cepFocus,
-            keyboardType: TextInputType.number,
-            textInputAction: TextInputAction.done,
-            inputFormatters: [
-              FilteringTextInputFormatter.digitsOnly,
-              LengthLimitingTextInputFormatter(8),
-            ],
-            onEditingComplete: () {
-              _cepFocus.unfocus();
-              unawaited(_aoCepPronto());
-            },
-            onChanged: (_) {
-              // CEP alterado manualmente: libera nova consulta e não bloqueia por CNPJ.
-              if (!_preenchendoAuto) {
-                _enderecoViaCnpj = false;
-              }
-            },
-            suffix: _buscandoCep
-                ? const Padding(
-                    padding: EdgeInsets.all(12),
-                    child: SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                : const Icon(Icons.location_on_outlined),
-          ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _endereco,
-            label: 'Endereço',
-            campoKey: 'endereco',
-            textCapitalization: TextCapitalization.characters,
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: _campo(
-                  controller: _numero,
-                  label: 'Número',
-                  campoKey: 'numero',
-                  focusNode: _numeroFocus,
-                  keyboardType: TextInputType.text,
-                ),
+          if (_clienteId != null || _cliente.text.trim().isNotEmpty) ...[
+            _gap(6),
+            Text(
+              _clienteId != null
+                  ? 'Cliente: ${_cliente.text.trim()}'
+                  : 'Novo: ${_cliente.text.trim()}',
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.primaryBlue,
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                flex: 3,
-                child: _campo(
-                  controller: _bairro,
-                  label: 'Bairro',
-                  campoKey: 'bairro',
-                  textCapitalization: TextCapitalization.characters,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: _campo(
-                  controller: _cidade,
-                  label: 'Cidade',
-                  campoKey: 'cidade',
-                  textCapitalization: TextCapitalization.characters,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _campo(
-                  controller: _uf,
-                  label: 'UF',
-                  campoKey: 'uf',
-                  maxLength: 2,
-                  textCapitalization: TextCapitalization.characters,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z]')),
-                    LengthLimitingTextInputFormatter(2),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          const Text(
-            'Equipamento / Veículo',
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w800,
-              color: AppTheme.text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
             ),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'Campos opcionais — mesmos do ERP (aba Equipamento).',
-            style: TextStyle(color: AppTheme.muted, fontSize: 12),
-          ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _equipamento,
-            label: 'Equipamento / Marca',
-            campoKey: 'equipamento',
-            textCapitalization: TextCapitalization.characters,
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: _campo(
-                  controller: _modelo,
-                  label: 'Modelo',
-                  campoKey: 'modelo',
-                  textCapitalization: TextCapitalization.characters,
-                ),
+          ],
+          _gap(8),
+          _expansivel(
+            titulo: 'Cadastrar novo cliente',
+            aberto: _cadastroClienteAberto,
+            onChanged: _aoAbrirCadastroCliente,
+            subtitulo: 'CPF/CNPJ, endereço e contatos',
+            filhos: [
+              _campo(
+                controller: _cpfCnpj,
+                label: 'CPF ou CNPJ',
+                campoKey: 'cpfCnpj',
+                focusNode: _cpfCnpjFocus,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.done,
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(14),
+                ],
+                onEditingComplete: () {
+                  _cpfCnpjFocus.unfocus();
+                  unawaited(_aoDocumentoPronto());
+                },
+                suffix: _buscandoCnpj
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : const Icon(Icons.badge_outlined, size: 20),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _campo(
-                  controller: _ano,
-                  label: 'Ano',
-                  campoKey: 'ano',
-                  keyboardType: TextInputType.text,
-                  maxLength: 12,
-                ),
+              _gap(),
+              _campo(
+                controller: _cliente,
+                label: 'Razão Social / Cliente',
+                campoKey: 'cliente',
+                textCapitalization: TextCapitalization.characters,
+                onChanged: (v) {
+                  if (_clienteId != null &&
+                      v.trim().toUpperCase() !=
+                          _buscaCliente.text.trim().toUpperCase()) {
+                    setState(() => _clienteId = null);
+                  }
+                },
+              ),
+              _gap(),
+              _campo(
+                controller: _fantasia,
+                label: 'Nome Fantasia',
+                campoKey: 'fantasia',
+                textCapitalization: TextCapitalization.characters,
+              ),
+              _gap(),
+              _campo(
+                controller: _telefone,
+                label: 'Telefone',
+                campoKey: 'telefone',
+                keyboardType: TextInputType.phone,
+              ),
+              _gap(),
+              _campo(
+                controller: _email,
+                label: 'E-mail',
+                campoKey: 'email',
+                keyboardType: TextInputType.emailAddress,
+              ),
+              _gap(),
+              _campo(
+                controller: _cep,
+                label: 'CEP',
+                campoKey: 'cep',
+                focusNode: _cepFocus,
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.done,
+                inputFormatters: [
+                  FilteringTextInputFormatter.digitsOnly,
+                  LengthLimitingTextInputFormatter(8),
+                ],
+                onEditingComplete: () {
+                  _cepFocus.unfocus();
+                  unawaited(_aoCepPronto());
+                },
+                onChanged: (_) {
+                  if (!_preenchendoAuto) {
+                    _enderecoViaCnpj = false;
+                  }
+                },
+                suffix: _buscandoCep
+                    ? const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : const Icon(Icons.location_on_outlined, size: 20),
+              ),
+              _gap(),
+              _campo(
+                controller: _endereco,
+                label: 'Endereço',
+                campoKey: 'endereco',
+                textCapitalization: TextCapitalization.characters,
+              ),
+              _gap(),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 2,
+                    child: _campo(
+                      controller: _numero,
+                      label: 'Número',
+                      campoKey: 'numero',
+                      focusNode: _numeroFocus,
+                      keyboardType: TextInputType.text,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 3,
+                    child: _campo(
+                      controller: _bairro,
+                      label: 'Bairro',
+                      campoKey: 'bairro',
+                      textCapitalization: TextCapitalization.characters,
+                    ),
+                  ),
+                ],
+              ),
+              _gap(),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: _campo(
+                      controller: _cidade,
+                      label: 'Cidade',
+                      campoKey: 'cidade',
+                      textCapitalization: TextCapitalization.characters,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _campo(
+                      controller: _uf,
+                      label: 'UF',
+                      campoKey: 'uf',
+                      maxLength: 2,
+                      textCapitalization: TextCapitalization.characters,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z]')),
+                        LengthLimitingTextInputFormatter(2),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _campo(
-                  controller: _placa,
-                  label: 'Placa',
-                  campoKey: 'placa',
-                  textCapitalization: TextCapitalization.characters,
-                  maxLength: 8,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9]')),
-                    LengthLimitingTextInputFormatter(7),
-                  ],
-                ),
+          _gap(12),
+          TextField(
+            controller: _buscaEquipamento,
+            focusNode: _buscaEquipFocus,
+            enabled: !_salvando,
+            style: const TextStyle(fontSize: 14),
+            decoration: InputDecoration(
+              labelText: 'Pesquisar equipamento / veículo',
+              hintText: 'Descrição, placa, modelo ou nº série',
+              isDense: true,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              suffixIcon: _buscandoEquip
+                  ? const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  : const Icon(Icons.search, size: 20),
+            ),
+            textCapitalization: TextCapitalization.characters,
+          ),
+          if (_sugestoesEquip.isNotEmpty) ...[
+            _gap(6),
+            Card(
+              margin: EdgeInsets.zero,
+              child: Column(
+                children: _sugestoesEquip.take(8).map((os) {
+                  return ListTile(
+                    dense: true,
+                    visualDensity: VisualDensity.compact,
+                    title: Text(
+                      _rotuloEquipSugestao(os),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
+                      ),
+                    ),
+                    subtitle: Text(
+                      _subEquipSugestao(os),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11),
+                    ),
+                    onTap: () => _selecionarEquipamento(os),
+                  );
+                }).toList(),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _campo(
-                  controller: _km,
-                  label: 'KM',
-                  campoKey: 'km',
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [
-                    FilteringTextInputFormatter.digitsOnly,
-                    LengthLimitingTextInputFormatter(7),
-                  ],
-                ),
+            ),
+          ],
+          if (_equipamento.text.trim().isNotEmpty ||
+              _placa.text.trim().isNotEmpty) ...[
+            _gap(6),
+            Text(
+              [
+                if (_equipamento.text.trim().isNotEmpty)
+                  _equipamento.text.trim(),
+                if (_modelo.text.trim().isNotEmpty) _modelo.text.trim(),
+                if (_placa.text.trim().isNotEmpty) _placa.text.trim(),
+              ].join(' · '),
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: AppTheme.primaryBlue,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+          _gap(8),
+          _expansivel(
+            titulo: 'Cadastrar novo equipamento',
+            aberto: _cadastroEquipAberto,
+            onChanged: _aoAbrirCadastroEquip,
+            subtitulo: 'Marca, modelo, placa, série e demais dados',
+            filhos: [
+              _campo(
+                controller: _equipamento,
+                label: 'Equipamento / Marca',
+                campoKey: 'equipamento',
+                textCapitalization: TextCapitalization.characters,
+              ),
+              _gap(),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: _campo(
+                      controller: _modelo,
+                      label: 'Modelo',
+                      campoKey: 'modelo',
+                      textCapitalization: TextCapitalization.characters,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _campo(
+                      controller: _ano,
+                      label: 'Ano',
+                      campoKey: 'ano',
+                      keyboardType: TextInputType.text,
+                      maxLength: 12,
+                    ),
+                  ),
+                ],
+              ),
+              _gap(),
+              Row(
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: _campo(
+                      controller: _placa,
+                      label: 'Placa',
+                      campoKey: 'placa',
+                      focusNode: _placaFocus,
+                      textCapitalization: TextCapitalization.characters,
+                      maxLength: 8,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.allow(
+                          RegExp(r'[a-zA-Z0-9]'),
+                        ),
+                        LengthLimitingTextInputFormatter(7),
+                      ],
+                      onEditingComplete: () => _placaFocus.unfocus(),
+                      suffix: _consultandoPlaca
+                          ? const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              ),
+                            )
+                          : IconButton(
+                              tooltip: 'Consultar placa',
+                              icon: const Icon(Icons.search, size: 20),
+                              onPressed: _salvando || _consultandoPlaca
+                                  ? null
+                                  : () => unawaited(_consultarPlacaPeloBotao()),
+                            ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: _campo(
+                      controller: _km,
+                      label: 'KM',
+                      campoKey: 'km',
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.digitsOnly,
+                        LengthLimitingTextInputFormatter(7),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              _gap(),
+              _campo(
+                controller: _numeroSerie,
+                label: 'Nº Série / IMEI',
+                campoKey: 'numeroSerie',
+                textCapitalization: TextCapitalization.characters,
+              ),
+              _gap(),
+              Row(
+                children: [
+                  Expanded(
+                    child: _campo(
+                      controller: _cor,
+                      label: 'Cor',
+                      campoKey: 'cor',
+                      textCapitalization: TextCapitalization.characters,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: _campo(
+                      controller: _chassi,
+                      label: 'Chassi',
+                      campoKey: 'chassi',
+                      textCapitalization: TextCapitalization.characters,
+                    ),
+                  ),
+                ],
+              ),
+              _gap(),
+              _campo(
+                controller: _descricao2,
+                label: 'Complemento',
+                campoKey: 'descricao2',
+                textCapitalization: TextCapitalization.characters,
+                maxLines: 2,
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _numeroSerie,
-            label: 'Nº Série / IMEI',
-            campoKey: 'numeroSerie',
-            textCapitalization: TextCapitalization.characters,
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _campo(
-                  controller: _cor,
-                  label: 'Cor',
-                  campoKey: 'cor',
-                  textCapitalization: TextCapitalization.characters,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                flex: 2,
-                child: _campo(
-                  controller: _chassi,
-                  label: 'Chassi',
-                  campoKey: 'chassi',
-                  textCapitalization: TextCapitalization.characters,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          _campo(
-            controller: _descricao2,
-            label: 'Complemento',
-            campoKey: 'descricao2',
-            textCapitalization: TextCapitalization.characters,
-            maxLines: 2,
-          ),
-          const SizedBox(height: 12),
+          _gap(12),
           _campo(
             controller: _problema,
             label: 'Problema informado',
             campoKey: 'problema',
             maxLines: 3,
           ),
-          const SizedBox(height: 24),
+          _gap(16),
           ElevatedButton(
             onPressed: _salvando ? null : _salvar,
             child: _salvando
@@ -777,7 +1232,7 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
                   )
                 : const Text('Salvar OS'),
           ),
-          const SizedBox(height: 10),
+          _gap(8),
           OutlinedButton(
             onPressed: _salvando ? null : () => Navigator.of(context).pop(),
             child: const Text('Cancelar'),

@@ -48,6 +48,7 @@ class ProdutoListCard extends StatelessWidget {
                   ),
                   clipBehavior: Clip.antiAlias,
                   child: ProdutoFotoImage(
+                    productId: produto.id,
                     networkUrl: fotoUrl,
                     width: 48,
                     height: 48,

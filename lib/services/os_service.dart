@@ -12,6 +12,7 @@ import 'package:unitec_os_app/services/api_client.dart';
 import 'package:unitec_os_app/services/os_create_vinculo.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/session/app_session.dart';
+import 'package:unitec_os_app/utils/placa_veiculo.dart';
 
 export 'package:unitec_os_app/models/cliente_resumo.dart';
 export 'package:unitec_os_app/models/produto_resumo.dart';
@@ -23,15 +24,41 @@ class OsService {
   final ApiClient _client;
   final _db = AppDatabase.instance;
 
-  Future<List<OrdemServico>> listarMinhas({bool tentarSync = true}) async {
+  /// Lê só o SQLite. Sync fica em segundo plano via [SyncService].
+  Future<List<OrdemServico>> listarMinhas({bool tentarSync = false}) async {
     if (tentarSync && AppSession.isLoggedIn) {
-      try {
-        await SyncService.instance.tentarSincronizar();
-      } catch (_) {
-        // Offline / falha → usa cache local.
-      }
+      // Não bloqueia a UI: dispara sync e devolve o cache imediatamente.
+      // ignore: discarded_futures
+      SyncService.instance.sincronizarEmBackground();
     }
-    return _db.listOrdens();
+    return _db.listOrdensFiltradas(
+      dia: DateTime.now(),
+      limit: 100,
+      leve: true,
+    );
+  }
+
+  Future<List<OrdemServico>> listarMinhasFiltrado({
+    required DateTime dia,
+    String? status,
+    int limit = 100,
+    int offset = 0,
+  }) {
+    return _db.listOrdensFiltradas(
+      dia: dia,
+      status: status,
+      limit: limit,
+      offset: offset,
+      leve: true,
+    );
+  }
+
+  Future<Map<String, int>> contarStatusNoDia(DateTime dia) {
+    return _db.contarStatusNoDia(dia);
+  }
+
+  Future<int> contarOrdensNoDia(DateTime dia, {String? status}) {
+    return _db.contarOrdensNoDia(dia, status: status);
   }
 
   Future<OrdemServico?> obterPorKey(String key) async {
@@ -69,8 +96,11 @@ class OsService {
     return OrdemServico.fromJson(Map<String, dynamic>.from(data));
   }
 
-  Future<List<ClienteResumo>> buscarClientes(String termo) async {
-    final locais = await _db.buscarClientesLocal(termo);
+  Future<List<ClienteResumo>> buscarClientes(
+    String termo, {
+    int limit = 200,
+  }) async {
+    final locais = await _db.buscarClientesLocal(termo, limit: limit);
     if (await _db.catalogoSincronizado() || !SyncService.instance.podeTentarErp) {
       return locais;
     }
@@ -96,11 +126,13 @@ class OsService {
     String termo, {
     String tipo = 'produto',
     String? grupo,
+    int limit = 200,
   }) async {
     final locais = await _db.buscarProdutosLocal(
       termo,
       tipo: tipo,
       grupo: grupo,
+      limit: limit,
     );
     if (locais.isNotEmpty || await _db.catalogoSincronizado() || !SyncService.instance.podeTentarErp) {
       return locais;
@@ -207,6 +239,56 @@ class OsService {
     }
   }
 
+  /// Sugestões de equipamento a partir do histórico local/ERP (sem cadastro paralelo).
+  /// Deduplica por descrição+modelo+placa+série.
+  Future<List<OrdemServico>> buscarEquipamentos({
+    required String termo,
+    int? clienteId,
+    int limit = 30,
+  }) async {
+    final t = termo.trim();
+    if (t.length < 2) return [];
+
+    final placaNorm = t.toUpperCase().replaceAll(RegExp(r'[\s\-]'), '');
+    final parecePlaca = placaNorm.length >= 5 &&
+        placaNorm.length <= 8 &&
+        RegExp(r'^[A-Z0-9]+$').hasMatch(placaNorm);
+
+    final brutos = await buscarHistorico(
+      clienteId: clienteId,
+      equipamento: parecePlaca ? '' : t,
+      placa: parecePlaca ? placaNorm : '',
+      limit: limit * 2,
+    );
+
+    // Se não parece placa, a busca local já cobre placa parcial via equipamento.
+    // Se parece placa e veio pouco, amplia com termo em equipamento também.
+    final extras = parecePlaca
+        ? await buscarHistorico(
+            clienteId: clienteId,
+            equipamento: t,
+            limit: limit,
+          )
+        : const <OrdemServico>[];
+
+    final map = <String, OrdemServico>{};
+    for (final os in [...brutos, ...extras]) {
+      final eq = os.equipamento.trim();
+      final modelo = os.modelo.trim();
+      final placa = os.placa.trim();
+      final serie = os.numeroSerie.trim();
+      if (eq.isEmpty && modelo.isEmpty && placa.isEmpty && serie.isEmpty) {
+        continue;
+      }
+      final key =
+          '${eq.toUpperCase()}|${modelo.toUpperCase()}|${placa.toUpperCase()}|$serie'
+              .toUpperCase();
+      map.putIfAbsent(key, () => os);
+      if (map.length >= limit) break;
+    }
+    return map.values.toList();
+  }
+
   List<OrdemServico> _mesclarHistorico(
     List<OrdemServico> locais,
     List<OrdemServico> remotos, {
@@ -249,8 +331,9 @@ class OsService {
     final agora = DateTime.now();
     final hora =
         '${agora.hour.toString().padLeft(2, '0')}:${agora.minute.toString().padLeft(2, '0')}';
+    // Inclui ano para o filtro por dia do SQLite (data_dia) listar offline corretamente.
     final dataHora =
-        '${agora.day.toString().padLeft(2, '0')}/${agora.month.toString().padLeft(2, '0')} $hora';
+        '${agora.day.toString().padLeft(2, '0')}/${agora.month.toString().padLeft(2, '0')}/${agora.year} $hora';
 
     final enderecoExibicao = _montarEndereco(
       logradouro: endereco,
@@ -422,6 +505,54 @@ class OsService {
       throw ApiException('${json['message'] ?? 'CEP não encontrado.'}');
     }
     return data.map((k, v) => MapEntry('$k', v?.toString() ?? ''));
+  }
+
+  /// Consulta placa via ERP (Verifica Online / cadastro local). Credenciais ficam só no ERP.
+  Future<ConsultaPlacaResultado> consultarPlaca(
+    String placa, {
+    bool somenteLocal = false,
+    bool forcarExterno = false,
+  }) async {
+    final normalizada = PlacaVeiculo.normalizar(placa);
+    if (!PlacaVeiculo.valida(normalizada)) {
+      throw ApiException('Informe uma placa válida (ABC1234 ou ABC1D23).');
+    }
+    if (!SyncService.instance.podeTentarErp) {
+      throw ApiException('Sem conexão com o ERP.');
+    }
+
+    final json = await _client.postJson(
+      '/consulta-placa',
+      auth: true,
+      body: {
+        'placa': normalizada,
+        'somente_local': somenteLocal,
+        'forcar_externo': forcarExterno,
+      },
+      timeout: const Duration(seconds: 45),
+    );
+
+    if (json['ok'] != true && !somenteLocal) {
+      throw ApiException(
+        '${json['message'] ?? 'Não foi possível consultar a placa.'}',
+        statusCode: 422,
+      );
+    }
+
+    final previewRaw = json['preview'];
+    final preview = <String, String>{};
+    if (previewRaw is Map) {
+      previewRaw.forEach((k, v) {
+        final valor = v?.toString().trim() ?? '';
+        if (valor.isNotEmpty) preview['$k'] = valor;
+      });
+    }
+
+    return ConsultaPlacaResultado(
+      fonte: '${json['fonte'] ?? ''}',
+      message: '${json['message'] ?? ''}',
+      preview: preview,
+    );
   }
 
   Future<void> enfileirarMidia({

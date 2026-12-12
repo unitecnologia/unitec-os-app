@@ -16,6 +16,7 @@ import 'package:unitec_os_app/services/os_service.dart';
 import 'package:unitec_os_app/services/sync_service.dart';
 import 'package:unitec_os_app/services/whatsapp_contato.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
+import 'package:unitec_os_app/utils/placa_veiculo.dart';
 import 'package:unitec_os_app/widgets/assinatura_pad_dialog.dart';
 import 'package:unitec_os_app/widgets/historico_os_sheet.dart';
 import 'package:unitec_os_app/widgets/incluir_peca_sheet.dart';
@@ -47,6 +48,14 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   final _chassi = TextEditingController();
   final _descricao2 = TextEditingController();
   final _problema = TextEditingController();
+  final _placaFocus = FocusNode();
+  final _scroll = ScrollController();
+  final _chaveAtendimento = GlobalKey();
+  final _chaveServicos = GlobalKey();
+  /// Pendências sinalizadas ao enviar faturamento (somem sozinhas ao corrigir).
+  final Set<_PendenciaOs> _pendenciasAtivas = {};
+  _PendenciaOs? _pendenciaDestacada;
+  Timer? _destaqueTimer;
   Timer? _persistirServicoTimer;
   bool _gravandoServico = false;
   bool _servicoPrestadoSujo = false;
@@ -54,7 +63,9 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   OrdemServico? _os;
   bool _carregando = true;
   bool _salvando = false;
+  bool _consultandoPlaca = false;
   String? _erro;
+  String? _placaResolvida;
 
   late String _status;
   String? _inicioAtendimento;
@@ -67,10 +78,14 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   final Set<String> _fotosSincronizadas = {};
   Uint8List? _assinaturaPng;
   bool _assinaturaSincronizada = false;
+  /// Equipamento/Veículo começa recolhido (padrão Nova OS).
+  bool _equipamentoAberto = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _placaFocus.addListener(_onPlacaFocusChanged);
     _carregar();
   }
 
@@ -78,11 +93,14 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _persistirServicoTimer?.cancel();
+    _destaqueTimer?.cancel();
+    _scroll.dispose();
     final os = _os;
     final texto = _servicoRealizado.text.trim();
     if (os != null && texto != os.servicoRealizado.trim()) {
       unawaited(_osService.gravarServicoPrestadoLocal(os, texto));
     }
+    _placaFocus.removeListener(_onPlacaFocusChanged);
     _servicoRealizado.dispose();
     _observacoes.dispose();
     _equipamento.dispose();
@@ -95,6 +113,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     _chassi.dispose();
     _descricao2.dispose();
     _problema.dispose();
+    _placaFocus.dispose();
     super.dispose();
   }
 
@@ -261,11 +280,112 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
     _ano.text = os.ano;
     _numeroSerie.text = os.numeroSerie;
     _placa.text = os.placa;
+    final placaNorm = PlacaVeiculo.normalizar(os.placa);
+    _placaResolvida = PlacaVeiculo.valida(placaNorm) ? placaNorm : null;
     _km.text = os.km?.toString() ?? '';
     _cor.text = os.cor;
     _chassi.text = os.chassi;
     _descricao2.text = os.descricao2;
     _problema.text = os.problema;
+  }
+
+  void _onPlacaFocusChanged() {
+    if (!_placaFocus.hasFocus) {
+      unawaited(_aoPlacaPronta(somenteLocal: true));
+    }
+  }
+
+  Future<void> _aoPlacaPronta({required bool somenteLocal}) async {
+    final placa = PlacaVeiculo.normalizar(_placa.text);
+    if (!PlacaVeiculo.valida(placa)) {
+      if (placa.isEmpty) _placaResolvida = null;
+      return;
+    }
+    if (somenteLocal && placa == _placaResolvida) return;
+    await _consultarPlaca(placa, somenteLocal: somenteLocal);
+  }
+
+  Future<void> _consultarPlacaPeloBotao() async {
+    final placa = PlacaVeiculo.normalizar(_placa.text);
+    if (!PlacaVeiculo.valida(placa)) {
+      _toast('Informe uma placa válida (ABC1234 ou ABC1D23).');
+      return;
+    }
+    await _consultarPlaca(placa, somenteLocal: false);
+  }
+
+  Future<void> _consultarPlaca(
+    String placa, {
+    required bool somenteLocal,
+    bool forcarExterno = false,
+  }) async {
+    if (_consultandoPlaca) return;
+    if (!SyncService.instance.podeTentarErp) {
+      if (!somenteLocal) {
+        _toast('Sem conexão com o ERP. Preencha o veículo manualmente.');
+      }
+      return;
+    }
+
+    setState(() => _consultandoPlaca = true);
+    try {
+      final result = await _osService.consultarPlaca(
+        placa,
+        somenteLocal: somenteLocal,
+        forcarExterno: forcarExterno,
+      );
+      if (!mounted) return;
+      if (!result.temDados) {
+        if (!somenteLocal) {
+          _toast(result.message.isNotEmpty
+              ? result.message
+              : 'Veículo não encontrado para esta placa.');
+        }
+        return;
+      }
+      if (PlacaVeiculo.normalizar(_placa.text) != placa) return;
+      _aplicarPreviewPlaca(placa, result.preview);
+      if (!somenteLocal || result.fonte == 'local') {
+        final msg = result.message.trim();
+        if (msg.isNotEmpty) _toast(msg);
+      }
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (somenteLocal && (e.isOffline || e.statusCode == 422)) return;
+      _toast(e.message);
+    } catch (_) {
+      if (!mounted || somenteLocal) return;
+      _toast('Não foi possível consultar a placa.');
+    } finally {
+      if (mounted) setState(() => _consultandoPlaca = false);
+    }
+  }
+
+  void _aplicarPreviewPlaca(String placa, Map<String, String> preview) {
+    setState(() {
+      _placaResolvida = placa;
+      _placa.text = placa;
+      _equipamento.clear();
+      _modelo.clear();
+      _ano.clear();
+      _cor.clear();
+      _chassi.clear();
+
+      final descricao = (preview['descricao'] ?? '').trim();
+      final modelo = (preview['modelo'] ?? '').trim();
+      final ano = (preview['ano'] ?? '').trim();
+      final cor = (preview['cor'] ?? '').trim();
+      final chassi = (preview['chassi'] ?? '').trim();
+
+      if (descricao.isNotEmpty) {
+        _equipamento.text = descricao.toUpperCase();
+      }
+      if (modelo.isNotEmpty) _modelo.text = modelo.toUpperCase();
+      if (ano.isNotEmpty) _ano.text = ano;
+      if (cor.isNotEmpty) _cor.text = cor.toUpperCase();
+      if (chassi.isNotEmpty) _chassi.text = chassi.toUpperCase();
+      _equipamentoAberto = true;
+    });
   }
 
   ({String equipamento, String modelo, String ano, String numeroSerie, String placa, int? km, bool clearKm, String cor, String chassi, String descricao2, String problema})
@@ -438,16 +558,13 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   Future<void> _finalizarOs() async {
     if (_os == null || _salvando) return;
 
-    final iniciada = _status == 'Em andamento' ||
-        _status == 'Finalizada' ||
-        (_inicioAtendimento != null && _inicioAtendimento!.trim().isNotEmpty);
-    if (!iniciada || _status == 'Pendente') {
-      _toast('Inicie o atendimento antes de enviar a OS para faturamento.');
-      return;
-    }
-
-    if (_servicos.isEmpty) {
-      _toast('Informe pelo menos um serviço realizado antes de enviar para faturamento.');
+    // Pendências na ordem em que aparecem na tela: a 1ª recebe o scroll.
+    final pendencias = <_PendenciaOs>[
+      if (!_atendimentoIniciado) _PendenciaOs.atendimento,
+      if (_servicos.isEmpty) _PendenciaOs.servicos,
+    ];
+    if (pendencias.isNotEmpty) {
+      _sinalizarPendencias(pendencias);
       return;
     }
 
@@ -474,6 +591,80 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
 
     await _salvar(finalizar: true);
   }
+
+  bool get _atendimentoIniciado {
+    final iniciada = _status == 'Em andamento' ||
+        _status == 'Finalizada' ||
+        (_inicioAtendimento != null && _inicioAtendimento!.trim().isNotEmpty);
+    return iniciada && _status != 'Pendente';
+  }
+
+  bool _pendenciaResolvida(_PendenciaOs p) {
+    switch (p) {
+      case _PendenciaOs.atendimento:
+        return _atendimentoIniciado;
+      case _PendenciaOs.servicos:
+        return _servicos.isNotEmpty;
+    }
+  }
+
+  GlobalKey _chavePendencia(_PendenciaOs p) =>
+      p == _PendenciaOs.atendimento ? _chaveAtendimento : _chaveServicos;
+
+  String _mensagemPendencia(_PendenciaOs p) {
+    switch (p) {
+      case _PendenciaOs.atendimento:
+        return 'Inicie o atendimento antes de enviar a OS para faturamento.';
+      case _PendenciaOs.servicos:
+        return 'Informe pelo menos um serviço realizado antes de enviar para faturamento.';
+    }
+  }
+
+  /// Avisa no rodapé, marca as seções pendentes, rola até a primeira e
+  /// destaca-a por alguns segundos. O aviso inline some ao corrigir.
+  void _sinalizarPendencias(List<_PendenciaOs> pendencias) {
+    final primeira = pendencias.first;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _pendenciasAtivas
+        ..clear()
+        ..addAll(pendencias);
+      _pendenciaDestacada = primeira;
+    });
+    _destaqueTimer?.cancel();
+    _destaqueTimer = Timer(const Duration(milliseconds: 3200), () {
+      if (!mounted) return;
+      setState(() => _pendenciaDestacada = null);
+    });
+    final extra = pendencias.length > 1
+        ? ' (+${pendencias.length - 1} pendência${pendencias.length > 2 ? 's' : ''})'
+        : '';
+    _toast('${_mensagemPendencia(primeira)}$extra');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final ctx = _chavePendencia(primeira).currentContext;
+      if (ctx == null) return;
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 450),
+        curve: Curves.easeOutCubic,
+        alignment: 0.08,
+      );
+    });
+  }
+
+  /// Remove avisos de pendências já corrigidas (chamado no build).
+  void _limparPendenciasResolvidas() {
+    if (_pendenciasAtivas.isEmpty) return;
+    _pendenciasAtivas.removeWhere(_pendenciaResolvida);
+    if (_pendenciaDestacada != null &&
+        !_pendenciasAtivas.contains(_pendenciaDestacada)) {
+      _pendenciaDestacada = null;
+    }
+  }
+
+  String? _avisoPendencia(_PendenciaOs p) =>
+      _pendenciasAtivas.contains(p) ? _mensagemPendencia(p) : null;
 
   Future<void> _adicionarPeca() async {
     final selecionado = await SelecionarProdutoSheet.abrir(
@@ -958,6 +1149,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       );
     }
 
+    _limparPendenciasResolvidas();
     final os = _os!;
     final corStatus = _corStatus(_status);
     // Faturada, aguardando faturamento, cancelada ou trava fiscal refletida no status.
@@ -1004,8 +1196,13 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
       body: Column(
         children: [
           Expanded(
-            child: ListView(
+            // Column em scroll (não ListView lazy) para o scroll até a
+            // pendência sempre achar o contexto da seção.
+            child: SingleChildScrollView(
+              controller: _scroll,
               padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+              child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Card(
                   child: Padding(
@@ -1092,8 +1289,16 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                   ),
                 ),
                 const SizedBox(height: 6),
-                _Bloco(
-                  titulo: 'Equipamento / Veículo',
+                _BlocoEquipamentoExpansivel(
+                  aberto: _equipamentoAberto,
+                  onToggle: () =>
+                      setState(() => _equipamentoAberto = !_equipamentoAberto),
+                  resumo: [
+                    if (_equipamento.text.trim().isNotEmpty)
+                      _equipamento.text.trim(),
+                    if (_modelo.text.trim().isNotEmpty) _modelo.text.trim(),
+                    if (_placa.text.trim().isNotEmpty) _placa.text.trim(),
+                  ].join(' · '),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -1138,24 +1343,54 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                       Row(
                         children: [
                           Expanded(
+                            flex: 3,
                             child: TextField(
                               controller: _placa,
+                              focusNode: _placaFocus,
                               enabled: !finalizada && !_salvando,
                               textCapitalization: TextCapitalization.characters,
+                              textInputAction: TextInputAction.next,
+                              onEditingComplete: () => _placaFocus.unfocus(),
                               inputFormatters: [
                                 FilteringTextInputFormatter.allow(
                                   RegExp(r'[a-zA-Z0-9]'),
                                 ),
                                 LengthLimitingTextInputFormatter(7),
                               ],
-                              decoration: const InputDecoration(
+                              decoration: InputDecoration(
                                 labelText: 'Placa',
                                 isDense: true,
+                                suffixIcon: _consultandoPlaca
+                                    ? const Padding(
+                                        padding: EdgeInsets.all(12),
+                                        child: SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        ),
+                                      )
+                                    : IconButton(
+                                        tooltip: 'Consultar placa',
+                                        icon: const Icon(
+                                          Icons.search,
+                                          size: 20,
+                                        ),
+                                        onPressed: finalizada ||
+                                                _salvando ||
+                                                _consultandoPlaca
+                                            ? null
+                                            : () => unawaited(
+                                                  _consultarPlacaPeloBotao(),
+                                                ),
+                                      ),
                               ),
                             ),
                           ),
                           const SizedBox(width: 8),
                           Expanded(
+                            flex: 2,
                             child: TextField(
                               controller: _km,
                               enabled: !finalizada && !_salvando,
@@ -1222,22 +1457,30 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                           isDense: true,
                         ),
                       ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: _problema,
-                        enabled: !finalizada && !_salvando,
-                        maxLines: 3,
-                        decoration: const InputDecoration(
-                          labelText: 'Problema informado',
-                          isDense: true,
-                        ),
-                      ),
                     ],
                   ),
                 ),
                 const SizedBox(height: 6),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                    child: TextField(
+                      controller: _problema,
+                      enabled: !finalizada && !_salvando,
+                      maxLines: 3,
+                      decoration: const InputDecoration(
+                        labelText: 'Problema informado (Defeito)',
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
                 _Bloco(
+                  key: _chaveAtendimento,
                   titulo: 'Atendimento',
+                  aviso: _avisoPendencia(_PendenciaOs.atendimento),
+                  destaque: _pendenciaDestacada == _PendenciaOs.atendimento,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -1274,7 +1517,10 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                 ),
                 const SizedBox(height: 6),
                 _Bloco(
+                  key: _chaveServicos,
                   titulo: 'Serviços realizados',
+                  aviso: _avisoPendencia(_PendenciaOs.servicos),
+                  destaque: _pendenciaDestacada == _PendenciaOs.servicos,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -1750,6 +1996,7 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                   ),
                 ),
               ],
+              ),
             ),
           ),
           SafeArea(
@@ -1764,11 +2011,19 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                 children: [
                   Expanded(
                     child: OutlinedButton(
-                      onPressed: (_salvando || finalizada) ? null : () => _salvar(),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size.fromHeight(52),
+                        textStyle: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      onPressed:
+                          (_salvando || finalizada) ? null : () => _salvar(),
                       child: _salvando
                           ? const SizedBox(
-                              height: 18,
-                              width: 18,
+                              height: 22,
+                              width: 22,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
                           : const Text('Salvar'),
@@ -1779,6 +2034,11 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                     child: ElevatedButton(
                       style: ElevatedButton.styleFrom(
                         backgroundColor: const Color(0xFF9A3412),
+                        minimumSize: const Size.fromHeight(52),
+                        textStyle: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                        ),
                       ),
                       onPressed: (_salvando || finalizada)
                           ? null
@@ -1797,31 +2057,188 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
   }
 }
 
-class _Bloco extends StatelessWidget {
-  const _Bloco({required this.titulo, required this.child});
+/// Seção Equipamento/Veículo recolhida por padrão; controllers ficam no State.
+class _BlocoEquipamentoExpansivel extends StatelessWidget {
+  const _BlocoEquipamentoExpansivel({
+    required this.aberto,
+    required this.onToggle,
+    required this.resumo,
+    required this.child,
+  });
 
-  final String titulo;
+  final bool aberto;
+  final VoidCallback onToggle;
+  final String resumo;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              titulo,
-              style: const TextStyle(
-                color: AppTheme.primaryBlue,
-                fontWeight: FontWeight.w800,
-                fontSize: 13,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: onToggle,
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'Equipamento / Veículo',
+                          style: TextStyle(
+                            color: AppTheme.primaryBlue,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                          ),
+                        ),
+                        if (!aberto && resumo.trim().isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            resumo,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppTheme.muted,
+                            ),
+                          ),
+                        ] else if (!aberto) ...[
+                          const SizedBox(height: 2),
+                          const Text(
+                            'Toque para expandir',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: AppTheme.muted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  Icon(
+                    aberto
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    color: AppTheme.primaryBlue,
+                  ),
+                ],
               ),
             ),
-            const SizedBox(height: 6),
-            child,
-          ],
+          ),
+          if (aberto)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: child,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Pendências obrigatórias validadas ao enviar para faturamento.
+enum _PendenciaOs { atendimento, servicos }
+
+class _Bloco extends StatelessWidget {
+  const _Bloco({
+    super.key,
+    required this.titulo,
+    required this.child,
+    this.aviso,
+    this.destaque = false,
+  });
+
+  final String titulo;
+  final Widget child;
+
+  /// Pendência obrigatória: mostra borda e mensagem enquanto não corrigida.
+  final String? aviso;
+
+  /// Destaque visual temporário (brilho) logo após o scroll automático.
+  final bool destaque;
+
+  static const _alerta = Color(0xFFDC2626);
+
+  @override
+  Widget build(BuildContext context) {
+    final comAviso = aviso != null;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 300),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(10),
+        boxShadow: destaque
+            ? [
+                BoxShadow(
+                  color: _alerta.withValues(alpha: 0.35),
+                  blurRadius: 14,
+                  spreadRadius: 2,
+                ),
+              ]
+            : const [],
+      ),
+      foregroundDecoration: comAviso
+          ? BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: _alerta, width: destaque ? 2.2 : 1.4),
+            )
+          : null,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                titulo,
+                style: const TextStyle(
+                  color: AppTheme.primaryBlue,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 13,
+                ),
+              ),
+              const SizedBox(height: 6),
+              if (comAviso) ...[
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFEF2F2),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(
+                        Icons.error_outline,
+                        size: 16,
+                        color: _alerta,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          aviso!,
+                          style: const TextStyle(
+                            color: Color(0xFF991B1B),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            height: 1.25,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              child,
+            ],
+          ),
         ),
       ),
     );

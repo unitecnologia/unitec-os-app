@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:unitec_os_app/auth/auth_diag.dart';
+import 'package:unitec_os_app/auth/credential_store.dart';
 import 'package:unitec_os_app/config/api_config.dart';
 import 'package:unitec_os_app/config/app_version.dart';
 import 'package:unitec_os_app/screens/home_screen.dart';
@@ -11,7 +13,6 @@ import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
 import 'package:unitec_os_app/update/app_updater.dart';
 import 'package:unitec_os_app/update/update_dialog.dart';
-
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -30,6 +31,8 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _manterConectado = false;
   bool _carregando = false;
   bool _aparelhoAprovado = false;
+  bool _erpOnline = false;
+  bool _modoOffline = false;
   bool _consultandoAtualizacao = false;
   String? _pairingCode;
   String? _statusAparelho;
@@ -58,49 +61,99 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() {
       _carregando = true;
       _erro = null;
+      _modoOffline = false;
+      _erpOnline = false;
       _manterConectado = AppSession.manterConectado;
     });
 
-    if (AppSession.isLoggedIn && AppSession.manterConectado) {
-      if (!mounted) return;
-      Navigator.of(context).pushReplacementNamed(HomeScreen.route);
+    await DeviceIdentity.ensureReady();
+    if (!mounted) return;
+
+    // Autorização local (padrão FV): não depende da API para reabrir.
+    // NÃO restaura sessão a partir do cache — após Sair fica no login (como FV).
+    final aprovadoLocal = DeviceIdentity.approvedCached;
+    setState(() {
+      _aparelhoAprovado = aprovadoLocal;
+      _pairingCode = DeviceIdentity.pairingCodeCached;
+      _statusAparelho = aprovadoLocal ? 'autorizado (local)' : 'pendente';
+    });
+
+    // Sem rede: não tenta descobrir servidor (evita ficar preso na API).
+    if (aprovadoLocal && SyncService.instance.semRede) {
+      await _aplicarModoOffline(
+        mensagem: AppSession.manterConectado || AppSession.offlineReady
+            ? 'Sem internet. Informe usuário e senha para entrar offline.'
+            : 'Sem internet. Aparelho autorizado — use login offline se já '
+                  'entrou online com Manter conectado neste aparelho.',
+      );
       return;
+    }
+
+    // Já tem credencial offline: ping rápido; se falhar, entra no modo local.
+    if (aprovadoLocal && await CredentialStore.hasVerifier()) {
+      final pingOk = await _auth.ping();
+      if (!pingOk) {
+        await _aplicarModoOffline(
+          mensagem:
+              'ERP indisponível. Use usuário e senha para entrar offline '
+              '(exige login online prévio com Manter conectado).',
+        );
+        return;
+      }
     }
 
     try {
       final found = await _auth.discoverDevServer(preferred: _url.text);
       if (found == null) {
-        // Mantém o que o usuário digitou (já normalizado/salvo se for público).
         _url.text = ApiConfig.erpBaseUrl;
-        if (AppSession.isLoggedIn) {
-          if (!mounted) return;
-          setState(() {
-            _carregando = false;
-            _erro =
-                'ERP offline. Você pode continuar com os dados locais '
-                '(Entrar offline abaixo) ou aguardar a conexão.';
-          });
-          return;
-        }
-        setState(() {
-          _erro =
-              'ERP não respondeu em ${ApiConfig.erpBaseUrl}.\n'
-              'Use o HTTPS do túnel sem porta, ex.:\n'
-              'https://minimercadoayalamatriz.unierp.uk';
-          _carregando = false;
-        });
+        await _aplicarModoOffline(
+          mensagem: aprovadoLocal
+              ? 'ERP indisponível. Use login offline ou Continuar offline '
+                    'se houver sessão neste aparelho.'
+              : 'ERP indisponível. A autorização do aparelho exige conexão com o ERP.',
+        );
         return;
       }
       _url.text = found;
       ApiConfig.setErpBaseUrl(found);
       await ApiConfig.saveUrl();
+      _erpOnline = true;
+      _modoOffline = false;
       await _registrarAparelho();
     } on ApiException catch (e) {
+      if (e.isDeviceBlocked) {
+        await DeviceIdentity.setApproved(false);
+        if (!mounted) return;
+        setState(() {
+          _erro = e.message;
+          _carregando = false;
+          _aparelhoAprovado = false;
+          _statusAparelho = 'não autorizado';
+          _modoOffline = false;
+        });
+        _iniciarPolling();
+        return;
+      }
+      // Indisponibilidade do ERP NÃO invalida sessão/autorização local.
+      if (aprovadoLocal) {
+        await _aplicarModoOffline(
+          mensagem: 'ERP indisponível. Trabalho local liberado neste aparelho.',
+        );
+        return;
+      }
+      if (!mounted) return;
       setState(() {
         _erro = e.message;
         _carregando = false;
       });
     } catch (e) {
+      if (aprovadoLocal) {
+        await _aplicarModoOffline(
+          mensagem: 'ERP indisponível. Trabalho local liberado neste aparelho.',
+        );
+        return;
+      }
+      if (!mounted) return;
       setState(() {
         _erro = 'Falha ao conectar no ERP.\n$e';
         _carregando = false;
@@ -108,28 +161,133 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _registrarAparelho() async {
-    await DeviceIdentity.ensureReady();
-
-    var status = await _auth.deviceStatus();
-    if (status.status == 'desconhecido' || status.status == 'revogado') {
-      status = await _auth.registerDevice();
-    } else {
-      status = await _auth.registerDevice();
+  /// Offline com aparelho já autorizado: libera login/continuar sem esperar API.
+  Future<void> _aplicarModoOffline({required String mensagem}) async {
+    final aprovado = DeviceIdentity.approvedCached;
+    if (!aprovado) {
+      if (!mounted) return;
+      setState(() {
+        _modoOffline = true;
+        _erpOnline = false;
+        _aparelhoAprovado = false;
+        _statusAparelho = 'pendente';
+        _pairingCode = DeviceIdentity.pairingCodeCached;
+        _erro = mensagem;
+        _carregando = false;
+      });
+      return;
     }
 
-    await DeviceIdentity.setApproved(status.approved);
+    final empresas = await _auth.listarEmpresasCache();
+    EmpresaOption? empresa;
+    if (empresas.isNotEmpty) {
+      if (AppSession.empresaId != null) {
+        for (final e in empresas) {
+          if (e.id == AppSession.empresaId) {
+            empresa = e;
+            break;
+          }
+        }
+      }
+      empresa ??= empresas.length == 1 ? empresas.first : empresa;
+      if (empresa == null && AppSession.empresaNome != null) {
+        final nome = AppSession.empresaNome!.toUpperCase();
+        for (final e in empresas) {
+          if (e.nome.toUpperCase() == nome) {
+            empresa = e;
+            break;
+          }
+        }
+      }
+      empresa ??= empresas.first;
+    } else if (AppSession.empresaId != null) {
+      empresa = EmpresaOption(
+        id: AppSession.empresaId!,
+        nome: (AppSession.empresaNome ?? 'EMPRESA').toUpperCase(),
+      );
+    }
 
     if (!mounted) return;
     setState(() {
-      _pairingCode = status.pairingCode;
+      _modoOffline = true;
+      _erpOnline = false;
+      _aparelhoAprovado = true;
+      _statusAparelho = 'autorizado (offline)';
+      _pairingCode = DeviceIdentity.pairingCodeCached;
+      _empresas = empresas.isNotEmpty
+          ? empresas
+          : (empresa != null ? [empresa] : <EmpresaOption>[]);
+      _empresa = empresa;
+      if (empresa != null) AppSession.empresaNome = empresa.nome;
+      // Prefere o login digitado (campo), não o nome de exibição.
+      if (_usuario.text.trim().isEmpty) {
+        if (AppSession.loginCampo.isNotEmpty) {
+          _usuario.text = AppSession.loginCampo;
+        } else if (AppSession.usuarioLogin.isNotEmpty &&
+            AppSession.usuarioLogin != 'USUÁRIO') {
+          _usuario.text = AppSession.usuarioLogin;
+        }
+      }
+      _erro = mensagem;
+      _carregando = false;
+    });
+  }
+
+  Future<void> _registrarAparelho() async {
+    await DeviceIdentity.ensureReady();
+
+    DeviceStatus status;
+    try {
+      // Já autorizado localmente: só confirma no servidor (padrão FV).
+      if (DeviceIdentity.approvedCached) {
+        try {
+          status = await _auth.deviceStatus();
+          if (!status.approved) {
+            status = await _auth.registerDevice();
+          }
+        } on ApiException catch (e) {
+          if (e.isOffline) {
+            await _aplicarModoOffline(
+              mensagem:
+                  'ERP indisponível. Aparelho já autorizado — modo local ativo.',
+            );
+            return;
+          }
+          if (e.isDeviceBlocked) {
+            await DeviceIdentity.setApproved(false);
+            status = await _auth.registerDevice();
+          } else {
+            rethrow;
+          }
+        }
+      } else {
+        status = await _auth.registerDevice();
+      }
+    } on ApiException catch (e) {
+      if (e.isOffline && DeviceIdentity.approvedCached) {
+        await _aplicarModoOffline(
+          mensagem:
+              'ERP indisponível. Aparelho já autorizado — modo local ativo.',
+        );
+        return;
+      }
+      rethrow;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _pairingCode = status.pairingCode ?? DeviceIdentity.pairingCodeCached;
       _statusAparelho = status.status;
       _aparelhoAprovado = status.approved;
+      _modoOffline = false;
+      _erpOnline = true;
       _carregando = false;
+      _erro = null;
     });
 
     if (status.approved) {
       await _carregarEmpresas();
+      _iniciarPollingRevalidacao();
     } else {
       _iniciarPolling();
     }
@@ -138,7 +296,7 @@ class _LoginScreenState extends State<LoginScreen> {
   void _iniciarPolling() {
     _poll?.cancel();
     _poll = Timer.periodic(const Duration(seconds: 3), (_) async {
-      if (!SyncService.instance.podeTentarErp) return;
+      if (!SyncService.instance.podeTentarErp && !_erpOnline) return;
       try {
         final status = await _auth.deviceStatus();
         if (!mounted) return;
@@ -146,36 +304,108 @@ class _LoginScreenState extends State<LoginScreen> {
           _pairingCode = status.pairingCode ?? _pairingCode;
           _statusAparelho = status.status;
           _aparelhoAprovado = status.approved;
+          _modoOffline = false;
+          _erpOnline = true;
+          if (status.approved) _erro = null;
         });
         if (status.approved) {
-          await DeviceIdentity.setApproved(true);
           _poll?.cancel();
           await _carregarEmpresas();
+          _iniciarPollingRevalidacao();
+        }
+      } on ApiException catch (e) {
+        if (e.isDeviceBlocked && mounted) {
+          setState(() {
+            _aparelhoAprovado = false;
+            _statusAparelho = 'não autorizado';
+          });
         }
       } catch (_) {}
     });
   }
 
-  Future<void> _carregarEmpresas() async {
+  /// Com aparelho já autorizado: reconsulta o ERP periodicamente quando online.
+  void _iniciarPollingRevalidacao() {
+    _poll?.cancel();
+    _poll = Timer.periodic(const Duration(seconds: 45), (_) async {
+      if (!SyncService.instance.podeTentarErp) return;
+      final status = await _auth.revalidarAparelho();
+      if (!mounted || status == null) return;
+      if (!status.approved) {
+        setState(() {
+          _aparelhoAprovado = false;
+          _statusAparelho = status.status;
+          _erro = 'Aparelho não autorizado no ERP. Solicite nova autorização.';
+        });
+        _iniciarPolling();
+      }
+    });
+  }
+
+  Future<void> _carregarEmpresas({bool offline = false}) async {
     setState(() {
       _carregando = true;
-      _erro = null;
+      if (!_modoOffline) _erro = null;
     });
     try {
-      final empresas = await _auth.listarEmpresas();
+      final empresas = offline
+          ? await _auth.listarEmpresasCache()
+          : await _auth.listarEmpresas();
       if (!mounted) return;
+      if (empresas.isEmpty && !offline) {
+        final cached = await _auth.listarEmpresasCache();
+        if (cached.isNotEmpty) {
+          setState(() {
+            _empresas = cached;
+            _empresa = _escolherEmpresa(cached);
+            AppSession.empresaNome = _empresa?.nome;
+            _modoOffline = true;
+            _carregando = false;
+          });
+          return;
+        }
+      }
       setState(() {
         _empresas = empresas;
-        _empresa = empresas.length == 1 ? empresas.first : null;
+        _empresa = _escolherEmpresa(empresas);
         AppSession.empresaNome = _empresa?.nome;
         _carregando = false;
       });
     } on ApiException catch (e) {
+      final voltouEspera = await _auth.syncDeviceApprovalFromError(e);
+      if (!mounted) return;
+      if (voltouEspera) {
+        setState(() {
+          _aparelhoAprovado = false;
+          _carregando = false;
+          _erro = e.message;
+        });
+        _iniciarPolling();
+        return;
+      }
+      if (e.isOffline || DeviceIdentity.approvedCached) {
+        final cached = await _auth.listarEmpresasCache();
+        if (cached.isNotEmpty) {
+          setState(() {
+            _empresas = cached;
+            _empresa = _escolherEmpresa(cached);
+            AppSession.empresaNome = _empresa?.nome;
+            _modoOffline = true;
+            _aparelhoAprovado = true;
+            _erro = 'ERP indisponível. Empresas do cache local.';
+            _carregando = false;
+          });
+          return;
+        }
+      }
       setState(() {
-        _erro = e.message;
+        _erro = e.isOffline
+            ? 'ERP indisponível. Sem empresas em cache neste aparelho.'
+            : e.message;
         _carregando = false;
       });
     } catch (_) {
+      if (!mounted) return;
       setState(() {
         _erro = 'Falha ao carregar empresas.';
         _carregando = false;
@@ -183,19 +413,54 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  EmpresaOption? _escolherEmpresa(List<EmpresaOption> empresas) {
+    if (empresas.isEmpty) return null;
+    if (AppSession.empresaId != null) {
+      for (final e in empresas) {
+        if (e.id == AppSession.empresaId) return e;
+      }
+    }
+    if (empresas.length == 1) return empresas.first;
+    return _empresa != null && empresas.any((e) => e.id == _empresa!.id)
+        ? _empresa
+        : null;
+  }
+
+  /// Só com sessão ATIVA já carregada (token). Não promove cache offline.
+  Future<void> _continuarOffline() async {
+    if (!DeviceIdentity.approvedCached && !_aparelhoAprovado) {
+      _toast('Aparelho ainda não autorizado. Conecte online para liberar.');
+      return;
+    }
+    if (!AppSession.isLoggedIn) {
+      _toast('Informe usuário e senha para entrar.');
+      return;
+    }
+    AppSession.manterConectado = _manterConectado;
+    await AppSession.persist();
+    SyncService.instance.aposLogin();
+    if (!mounted) return;
+    Navigator.of(context).pushReplacementNamed(HomeScreen.route);
+  }
+
   Future<void> _entrar() async {
     final usuario = _usuario.text.trim();
     final senha = _senha.text;
     final empresa = _empresa;
 
-    if (!_aparelhoAprovado) {
-      _toast('Aguarde a autorização do aparelho no ERP.');
+    if (!_aparelhoAprovado && !DeviceIdentity.approvedCached) {
+      _toast(
+        _modoOffline
+            ? 'Aparelho ainda não autorizado. Conecte online para liberar.'
+            : 'Aguarde a autorização do aparelho no ERP.',
+      );
       return;
     }
     if (empresa == null) {
       _toast('Selecione a empresa.');
       return;
     }
+
     if (usuario.isEmpty || senha.isEmpty) {
       _toast('Informe usuário e senha.');
       return;
@@ -205,29 +470,84 @@ class _LoginScreenState extends State<LoginScreen> {
     final anterior = ApiConfig.erpBaseUrl;
     try {
       ApiConfig.setErpBaseUrl(_url.text);
+      if (empresa.nome.trim().isNotEmpty) {
+        AppSession.empresaNome = empresa.nome;
+      }
       await _auth.login(
         usuario: usuario,
         senha: senha,
         empresaId: empresa.id,
+        forcarOffline: _modoOffline || SyncService.instance.semRede,
+        manterConectado: _manterConectado,
       );
-      AppSession.manterConectado = _manterConectado;
-      AppSession.empresaNome = empresa.nome;
+      // Só abre a Home depois da persistência confirmada (feita dentro do login).
+      await AuthDiag.snapshot('ui.antes_home');
       await ApiConfig.saveUrl();
-      await AppSession.persist();
+      SyncService.instance.aposLogin();
       if (!mounted) return;
       Navigator.of(context).pushReplacementNamed(HomeScreen.route);
     } on ApiException catch (e) {
-      if (e.isOffline) {
+      await _auth.syncDeviceApprovalFromError(e);
+      if (e.isDeviceBlocked) {
+        if (!mounted) return;
+        setState(() {
+          _aparelhoAprovado = false;
+          _statusAparelho = 'não autorizado';
+          _erro = e.message;
+        });
+        _iniciarPolling();
+        _toast(e.message);
+      } else if (e.isOffline) {
         ApiConfig.setErpBaseUrl(anterior);
         _url.text = ApiConfig.erpBaseUrl;
-        _toast('ERP não respondeu. A URL anterior foi mantida.');
+        // Offline: tenta login local com hash+token (sem contornar autenticação).
+        try {
+          await _auth.login(
+            usuario: usuario,
+            senha: senha,
+            empresaId: empresa.id,
+            forcarOffline: true,
+            manterConectado: _manterConectado,
+          );
+          SyncService.instance.aposLogin();
+          if (!mounted) return;
+          Navigator.of(context).pushReplacementNamed(HomeScreen.route);
+        } on ApiException catch (offlineErr) {
+          if (mounted) setState(() {});
+          _toast(
+            AuthDiag.lastGate == null
+                ? offlineErr.message
+                : '${offlineErr.message}\nGate: ${AuthDiag.lastGate}',
+          );
+        }
       } else {
         _toast(e.message);
       }
     } catch (_) {
       ApiConfig.setErpBaseUrl(anterior);
       _url.text = ApiConfig.erpBaseUrl;
-      _toast('ERP não respondeu. A URL anterior foi mantida.');
+      try {
+        await _auth.login(
+          usuario: usuario,
+          senha: senha,
+          empresaId: empresa.id,
+          forcarOffline: true,
+          manterConectado: _manterConectado,
+        );
+        SyncService.instance.aposLogin();
+        if (!mounted) return;
+        Navigator.of(context).pushReplacementNamed(HomeScreen.route);
+      } catch (e) {
+        if (mounted) setState(() {});
+        final base = e is ApiException
+            ? e.message
+            : 'ERP não respondeu. Sem sessão offline válida neste aparelho.';
+        _toast(
+          AuthDiag.lastGate == null
+              ? base
+              : '$base\nGate: ${AuthDiag.lastGate}',
+        );
+      }
     } finally {
       if (mounted) setState(() => _carregando = false);
     }
@@ -313,206 +633,274 @@ class _LoginScreenState extends State<LoginScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppTheme.background,
+      resizeToAvoidBottomInset: true,
       body: SafeArea(
-        child: Stack(
+        child: Column(
           children: [
-            Center(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 20),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const Text(
-                        'UNI SISTEMAS',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: AppTheme.primaryBlue,
-                          fontSize: 18,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.2,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      const Text(
-                        'Unitec OS',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: AppTheme.primaryBlueDark,
-                          fontSize: 28,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Versão ${AppVersion.label}',
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: AppTheme.muted,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Center(child: _botaoAtualizar()),
-                      const SizedBox(height: 18),
-                      if (_erro != null) ...[
-                        Text(
-                          _erro!,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Color(0xFFB45309)),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (AppSession.isLoggedIn && !_aparelhoAprovado) ...[
-                        ElevatedButton(
-                          onPressed: _carregando
-                              ? null
-                              : () {
-                                  Navigator.of(context)
-                                      .pushReplacementNamed(HomeScreen.route);
-                                },
-                          child: const Text('Continuar offline'),
-                        ),
-                        const SizedBox(height: 12),
-                      ],
-                      if (!_aparelhoAprovado) ...[
-                        Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(14),
-                            child: Column(
-                              children: [
-                                const Text(
-                                  'Aguardando autorização do aparelho',
-                                  style: TextStyle(fontWeight: FontWeight.w800),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  'Código: ${_pairingCode ?? '—'}',
-                                  style: const TextStyle(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.w800,
-                                    color: AppTheme.primaryBlue,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  'Aparelho: ${DeviceIdentity.shortId}',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w600,
-                                    color: AppTheme.muted,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  'Status: ${_statusAparelho ?? 'pendente'}',
-                                  style: const TextStyle(color: AppTheme.muted),
-                                ),
-                                const SizedBox(height: 6),
-                                const Text(
-                                  'No ERP: Terminais → aba Aparelhos → Autorizar (F2).\n'
-                                  'Valida 1 vez. O código não muda ao sair e voltar.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(fontSize: 12, color: AppTheme.muted),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ] else ...[
-                        DropdownButtonFormField<EmpresaOption>(
-                          key: ValueKey(_empresa?.id ?? 'empresa-none'),
-                          initialValue: _empresa,
-                          decoration: const InputDecoration(
-                            labelText: 'Empresa',
-                            prefixIcon: Icon(Icons.business_outlined),
-                          ),
-                          items: _empresas
-                              .map(
-                                (e) => DropdownMenuItem(
-                                  value: e,
-                                  child: Text(e.nome, overflow: TextOverflow.ellipsis),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: _carregando
-                              ? null
-                              : (v) => setState(() {
-                                    _empresa = v;
-                                    AppSession.empresaNome = v?.nome;
-                                  }),
-                        ),
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _usuario,
-                          enabled: !_carregando,
-                          decoration: const InputDecoration(
-                            labelText: 'Usuário',
-                            prefixIcon: Icon(Icons.person_outline),
-                          ),
-                          textInputAction: TextInputAction.next,
-                        ),
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: _senha,
-                          enabled: !_carregando,
-                          obscureText: true,
-                          decoration: const InputDecoration(
-                            labelText: 'Senha',
-                            prefixIcon: Icon(Icons.lock_outline),
-                          ),
-                          onSubmitted: (_) {
-                            if (!_carregando) _entrar();
-                          },
-                        ),
-                        const SizedBox(height: 8),
-                        CheckboxListTile(
-                          value: _manterConectado,
-                          onChanged: _carregando
-                              ? null
-                              : (v) => setState(() => _manterConectado = v ?? false),
-                          contentPadding: EdgeInsets.zero,
-                          controlAffinity: ListTileControlAffinity.leading,
-                          dense: true,
-                          title: const Text(
-                            'Manter conectado',
-                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        ElevatedButton(
-                          onPressed: _carregando ? null : _entrar,
-                          child: _carregando
-                              ? const SizedBox(
-                                  height: 22,
-                                  width: 22,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2.4,
-                                    color: Colors.white,
-                                  ),
-                                )
-                              : const Text('Entrar'),
-                        ),
-                      ],
-                      if (_carregando && !_aparelhoAprovado && _erro == null) ...[
-                        const SizedBox(height: 16),
-                        const Center(child: CircularProgressIndicator()),
-                      ],
-                    ],
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 4, 4, 0),
+              child: Row(
+                children: [
+                  const Spacer(),
+                  _botaoAtualizar(),
+                  const SizedBox(width: 2),
+                  IconButton(
+                    tooltip: 'Configuração do servidor',
+                    onPressed: _carregando ? null : _abrirConfiguracao,
+                    icon: const Icon(Icons.settings_outlined),
+                    color: AppTheme.primaryBlue,
                   ),
-                ),
+                ],
               ),
             ),
-            Positioned(
-              top: 4,
-              right: 4,
-              child: IconButton(
-                tooltip: 'Configuração do servidor',
-                onPressed: _carregando ? null : _abrirConfiguracao,
-                icon: const Icon(Icons.settings_outlined),
-                color: AppTheme.primaryBlue,
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  return SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(22, 8, 22, 24),
+                    keyboardDismissBehavior:
+                        ScrollViewKeyboardDismissBehavior.manual,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minHeight: constraints.maxHeight - 8,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 420),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Text(
+                                'UNI SISTEMAS',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: AppTheme.primaryBlue,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 1.2,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                'Unitec OS',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: AppTheme.primaryBlueDark,
+                                  fontSize: 28,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                'Versão ${AppVersion.label}',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: AppTheme.muted,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              if (AuthDiag.lastGate != null) ...[
+                                const SizedBox(height: 10),
+                                Text(
+                                  'Gate offline: ${AuthDiag.lastGate}',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFFB45309),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(height: 16),
+                              if (_erro != null) ...[
+                                Text(
+                                  _erro!,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    color: Color(0xFFB45309),
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+                              if (AppSession.isLoggedIn &&
+                                  (_aparelhoAprovado ||
+                                      DeviceIdentity.approvedCached)) ...[
+                                ElevatedButton(
+                                  onPressed: _carregando
+                                      ? null
+                                      : _continuarOffline,
+                                  child: Text(
+                                    _modoOffline
+                                        ? 'Continuar offline'
+                                        : 'Continuar com sessão local',
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                              ],
+                              if (!_aparelhoAprovado) ...[
+                                Card(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(14),
+                                    child: Column(
+                                      children: [
+                                        Text(
+                                          _modoOffline
+                                              ? 'ERP indisponível'
+                                              : 'Aguardando autorização do aparelho',
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w800,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 8),
+                                        if (!_modoOffline) ...[
+                                          Text(
+                                            'Código: ${_pairingCode ?? '—'}',
+                                            style: const TextStyle(
+                                              fontSize: 22,
+                                              fontWeight: FontWeight.w800,
+                                              color: AppTheme.primaryBlue,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 6),
+                                        ],
+                                        Text(
+                                          'Aparelho: ${DeviceIdentity.shortId}',
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppTheme.muted,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          'Status: ${_statusAparelho ?? (_modoOffline ? 'sem conexão' : 'pendente')}',
+                                          style: const TextStyle(
+                                            color: AppTheme.muted,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          _modoOffline
+                                              ? 'Sem resposta do ERP (rede/túnel). '
+                                                    'A autorização local só é gravada após a 1ª liberação online.\n'
+                                                    'OS e pendências deste aparelho permanecem salvas.'
+                                              : 'No ERP: Terminais → aba Aparelhos → Autorizar (F2).\n'
+                                                    'Valida 1 vez. O código não muda ao sair e voltar.',
+                                          textAlign: TextAlign.center,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            color: AppTheme.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ] else ...[
+                                DropdownButtonFormField<EmpresaOption>(
+                                  key: ValueKey(_empresa?.id ?? 'empresa-none'),
+                                  initialValue: _empresa,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Empresa',
+                                    prefixIcon: Icon(Icons.business_outlined),
+                                  ),
+                                  items: _empresas
+                                      .map(
+                                        (e) => DropdownMenuItem(
+                                          value: e,
+                                          child: Text(
+                                            e.nome,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      )
+                                      .toList(),
+                                  onChanged: _carregando
+                                      ? null
+                                      : (v) => setState(() {
+                                          _empresa = v;
+                                          AppSession.empresaNome = v?.nome;
+                                        }),
+                                ),
+                                const SizedBox(height: 12),
+                                TextField(
+                                  controller: _usuario,
+                                  enabled: !_carregando,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Usuário',
+                                    prefixIcon: Icon(Icons.person_outline),
+                                  ),
+                                  textInputAction: TextInputAction.next,
+                                ),
+                                const SizedBox(height: 12),
+                                TextField(
+                                  controller: _senha,
+                                  enabled: !_carregando,
+                                  obscureText: true,
+                                  decoration: const InputDecoration(
+                                    labelText: 'Senha',
+                                    prefixIcon: Icon(Icons.lock_outline),
+                                  ),
+                                  onSubmitted: (_) {
+                                    if (!_carregando) _entrar();
+                                  },
+                                ),
+                                const SizedBox(height: 8),
+                                CheckboxListTile(
+                                  value: _manterConectado,
+                                  onChanged: _carregando
+                                      ? null
+                                      : (v) => setState(
+                                          () => _manterConectado = v ?? false,
+                                        ),
+                                  contentPadding: EdgeInsets.zero,
+                                  controlAffinity:
+                                      ListTileControlAffinity.leading,
+                                  dense: true,
+                                  title: const Text(
+                                    'Manter conectado',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                                ElevatedButton(
+                                  onPressed: _carregando ? null : _entrar,
+                                  child: _carregando
+                                      ? const SizedBox(
+                                          height: 22,
+                                          width: 22,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2.4,
+                                            color: Colors.white,
+                                          ),
+                                        )
+                                      : Text(
+                                          _modoOffline
+                                              ? 'Entrar offline'
+                                              : 'Entrar',
+                                        ),
+                                ),
+                              ],
+                              if (_carregando &&
+                                  !_aparelhoAprovado &&
+                                  _erro == null) ...[
+                                const SizedBox(height: 16),
+                                const Center(
+                                  child: CircularProgressIndicator(),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
               ),
             ),
           ],
