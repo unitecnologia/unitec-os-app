@@ -38,11 +38,8 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Seguranca: sessao do aparelho com validade deslizante, limite de tentativas de senha e lista de usuarios somente autenticada
-- OS: validacao de itens e vinculo de cliente no ERP, numeracao sem duplicidade, sincronizacao offline com quarentena de itens com erro
-- Catalogo: sincronizacao paginada e ETag por empresa/usuario/deposito; JSON grande processado fora da interface
-- Desempenho: miniaturas decodificadas no tamanho exibido, cache de fotos limitado a 60 MB e consultas da API em lote
-- Login, Manter conectado, Sair, acesso offline e layouts homologados na 1.0.20 preservados
+- Novo icone oficial do aplicativo (icone adaptativo Android com margens de seguranca)
+- Nenhuma outra alteracao: funcionalidades da 1.0.21 (homologada) preservadas
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 
 Write-Host "==> Publicando release $tag"
