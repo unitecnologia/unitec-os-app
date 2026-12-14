@@ -14,6 +14,7 @@ import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
 import 'package:unitec_os_app/update/app_updater.dart';
 import 'package:unitec_os_app/update/update_dialog.dart';
+import 'package:unitec_os_app/widgets/config_servidor_sheet.dart';
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -622,75 +623,27 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _abrirConfiguracao() async {
+    var conectou = false;
+    String? textoAntesDaBusca;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (ctx) {
-        return Padding(
-          padding: EdgeInsets.only(
-            left: 20,
-            right: 20,
-            top: 4,
-            bottom: MediaQuery.viewInsetsOf(ctx).bottom + 20,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Configuração do servidor',
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w800,
-                  color: AppTheme.text,
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _url,
-                enabled: !_carregando,
-                decoration: InputDecoration(
-                  labelText: 'URL do ERP',
-                  hintText: 'https://loja.unierp.uk',
-                  prefixIcon: const Icon(Icons.dns_outlined),
-                  helperText:
-                      'Túnel Cloudflare / unierp.uk: só HTTPS, sem :8000.\n'
-                      'Ex.: https://minimercadoayalamatriz.unierp.uk',
-                ),
-                keyboardType: TextInputType.url,
-                onSubmitted: (_) async {
-                  Navigator.of(ctx).pop();
-                  await _bootstrap();
-                },
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Conectando em: ${ApiConfig.erpBaseUrl}',
-                style: const TextStyle(fontSize: 12, color: AppTheme.muted),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Versão ${AppVersion.label}',
-                style: const TextStyle(fontSize: 12, color: AppTheme.muted),
-              ),
-              const SizedBox(height: 14),
-              OutlinedButton.icon(
-                onPressed: _carregando
-                    ? null
-                    : () async {
-                        Navigator.of(ctx).pop();
-                        await _bootstrap();
-                      },
-                icon: const Icon(Icons.sync),
-                label: const Text('Conectar / atualizar aparelho'),
-              ),
-              const SizedBox(height: 8),
-            ],
-          ),
-        );
-      },
+      builder: (ctx) => ConfigServidorSheet(
+        urlCtrl: _url,
+        ultimoEndereco: _urlConfirmada,
+        carregando: _carregando,
+        onEnderecoDaBusca: (antes) => textoAntesDaBusca = antes,
+        onConectar: () {
+          conectou = true;
+          return _bootstrap();
+        },
+      ),
     );
+    // Endereço achado na busca e não confirmado: o campo volta ao que era.
+    if (!conectou && textoAntesDaBusca != null) {
+      _url.text = textoAntesDaBusca!;
+    }
   }
 
   @override

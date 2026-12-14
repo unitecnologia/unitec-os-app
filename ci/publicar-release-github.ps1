@@ -38,8 +38,10 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Novo icone oficial do aplicativo (icone adaptativo Android com margens de seguranca)
-- Nenhuma outra alteracao: funcionalidades da 1.0.21 (homologada) preservadas
+- Busca automatica do servidor ERP na rede local (botao "Procurar servidor na rede", portas 8765/8000, validada pelo ping da API Unitec OS)
+- Endereco encontrado preenche o campo e so conecta apos confirmacao; botao "Reconectar" ao ultimo endereco
+- Endereco manual e acesso via tunel preservados; a busca so ocorre quando solicitada
+- Autenticacao, identificacao do servidor, sessao offline e dados locais inalterados
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 
 Write-Host "==> Publicando release $tag"
