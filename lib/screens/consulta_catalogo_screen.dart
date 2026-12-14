@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:unitec_os_app/config/api_config.dart';
+import 'package:unitec_os_app/screens/nova_os_screen.dart';
 import 'package:unitec_os_app/services/os_service.dart';
 import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/theme/app_theme.dart';
@@ -273,9 +274,30 @@ class _ConsultaCatalogoScreenState extends State<ConsultaCatalogoScreen> {
                   color: temMapa ? FvBrand.blue : Colors.black26,
                 ),
               ),
+              IconButton(
+                tooltip: 'Nova OS para este cliente',
+                onPressed: () => _novaOsParaCliente(c),
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                icon: const Icon(
+                  Icons.assignment_add,
+                  size: 20,
+                  color: FvBrand.green,
+                ),
+              ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  /// Abre a Nova OS (mesma tela/fluxo de criação) já com o cliente selecionado.
+  void _novaOsParaCliente(ClienteResumo c) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => NovaOsScreen(clienteInicial: c),
       ),
     );
   }

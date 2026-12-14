@@ -11,9 +11,13 @@ import 'package:unitec_os_app/theme/app_theme.dart';
 import 'package:unitec_os_app/utils/placa_veiculo.dart';
 
 class NovaOsScreen extends StatefulWidget {
-  const NovaOsScreen({super.key});
+  const NovaOsScreen({super.key, this.clienteInicial});
 
   static const route = '/nova-os';
+
+  /// Cliente já selecionado ao abrir (ex.: "Nova OS" a partir da lista de Clientes).
+  /// Os demais campos ficam em branco, como no fluxo normal.
+  final ClienteResumo? clienteInicial;
 
   @override
   State<NovaOsScreen> createState() => _NovaOsScreenState();
@@ -82,6 +86,17 @@ class _NovaOsScreenState extends State<NovaOsScreen> {
     _cpfCnpjFocus.addListener(_onCpfCnpjFocusChanged);
     _cepFocus.addListener(_onCepFocusChanged);
     _placaFocus.addListener(_onPlacaFocusChanged);
+
+    final inicial = widget.clienteInicial;
+    if (inicial != null) {
+      // Mesmo caminho de quem escolhe o cliente na pesquisa; depois descarta a busca
+      // automática que o texto preenchido dispararia (não reabre a lista de sugestões).
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _selecionarCliente(inicial);
+        _debounceCliente?.cancel();
+      });
+    }
   }
 
   @override
