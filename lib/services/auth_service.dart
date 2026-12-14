@@ -652,6 +652,8 @@ class AuthService {
     AppSession.bloquearEstoqueNegativo =
         userMap['bloquear_estoque_negativo'] == true ||
             userMap['bloquear_estoque_negativo'] == 1;
+    AppSession.alterarPrecoPeca =
+        userMap['alterar_preco_peca'] == true || userMap['alterar_preco_peca'] == 1;
 
     // Dados locais (OS, fila, catálogo) isolados por servidor + empresa + usuário.
     try {

@@ -68,9 +68,17 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
   late final TextEditingController _qtd;
   late final TextEditingController _descPct;
   late final TextEditingController _descValor;
-  late final double _precoUnitario;
+  late final TextEditingController _preco;
   bool _sincDesc = false;
   bool _confirmando = false;
+  String? _erroPreco;
+
+  /// Parâmetro da empresa (Parâmetros → Ordem de Serviço). Desligado: preço bloqueado.
+  bool get _editaPreco => AppSession.alterarPrecoPeca;
+
+  /// Preço usado no item: o digitado (com o parâmetro ligado) ou o do cadastro/tabela.
+  double get _precoUnitario =>
+      _editaPreco ? _parseNum(_preco.text) : widget.produto.preco;
 
   String _fmtNum(double v) => v.toStringAsFixed(2).replaceAll('.', ',');
 
@@ -80,7 +88,7 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
   @override
   void initState() {
     super.initState();
-    _precoUnitario = widget.produto.preco;
+    _preco = TextEditingController(text: _fmtNum(widget.produto.preco));
     _qtd = TextEditingController(text: _fmtQtd(widget.quantidadeInicial));
     _descPct = TextEditingController(text: _fmtNum(widget.descontoPctInicial));
     _descValor = TextEditingController(text: _fmtNum(widget.descontoValorInicial));
@@ -88,6 +96,7 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
 
   @override
   void dispose() {
+    _preco.dispose();
     _qtd.dispose();
     _descPct.dispose();
     _descValor.dispose();
@@ -178,6 +187,11 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
     if (_confirmando) return;
     final qtd = _quantidade;
     if (qtd <= 0) return;
+
+    if (_editaPreco && _precoUnitario <= 0) {
+      setState(() => _erroPreco = 'Informe o valor unitário (maior que zero).');
+      return;
+    }
 
     // Reserva OS respeita o parâmetro da empresa (mesmo do ERP).
     // ON  → bloqueia inclusão acima do disponível (físico − reservas).
@@ -290,22 +304,47 @@ class _IncluirPecaSheetState extends State<IncluirPecaSheet> {
                   ),
                   child: Column(
                     children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text(
-                            'Preço unitário (bloqueado)',
-                            style: TextStyle(color: Colors.black54),
-                          ),
-                          Text(
-                            brMoney(_precoUnitario),
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: FvBrand.blue,
+                      if (_editaPreco) ...[
+                        TextField(
+                          controller: _preco,
+                          keyboardType:
+                              const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(
+                            labelText: 'Preço unitário',
+                            prefixText: 'R\$ ',
+                            filled: true,
+                            fillColor: Colors.white,
+                            isDense: true,
+                            errorText: _erroPreco,
+                            helperText: (_precoUnitario - widget.produto.preco).abs() > 0.004
+                                ? 'Cadastro: ${brMoney(widget.produto.preco)}'
+                                : null,
+                            border: const OutlineInputBorder(
+                              borderRadius: BorderRadius.all(Radius.circular(12)),
                             ),
                           ),
-                        ],
-                      ),
+                          onChanged: (_) {
+                            _erroPreco = null;
+                            _syncFromPct();
+                          },
+                        ),
+                      ] else
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              'Preço unitário (bloqueado)',
+                              style: TextStyle(color: Colors.black54),
+                            ),
+                            Text(
+                              brMoney(_precoUnitario),
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w800,
+                                color: FvBrand.blue,
+                              ),
+                            ),
+                          ],
+                        ),
                       const SizedBox(height: 8),
                       Row(
                         children: [

@@ -22,6 +22,7 @@ class AppSession {
   static const _kEstoqueNome = 'unitec_os_estoque_nome';
   static const _kManter = 'unitec_os_manter_conectado';
   static const _kBloquearEstoqueNegativo = 'unitec_os_bloquear_estoque_negativo';
+  static const _kAlterarPrecoPeca = 'unitec_os_alterar_preco_peca';
   static const _kOfflineReady = 'unitec_os_offline_ready';
   static const _kServerUid = 'unitec_os_server_uid';
 
@@ -45,6 +46,9 @@ class AppSession {
   static String? estoqueNome;
   /// Parâmetro da empresa (ERP). Baixa só no faturamento; app só alerta.
   static bool bloquearEstoqueNegativo = false;
+  /// Parâmetro da empresa (ERP → Parâmetros → Ordem de Serviço): permite digitar o valor
+  /// unitário das peças. Padrão desabilitado; vale também offline (último valor recebido).
+  static bool alterarPrecoPeca = false;
   /// Credenciais offline gravadas (Manter conectado) — não implica sessão ativa.
   static bool offlineReady = false;
 
@@ -117,6 +121,7 @@ class AppSession {
     estoqueNome = prefs.getString(_kEstoqueNome);
     manterConectado = prefs.getBool(_kManter) ?? false;
     bloquearEstoqueNegativo = prefs.getBool(_kBloquearEstoqueNegativo) ?? false;
+    alterarPrecoPeca = prefs.getBool(_kAlterarPrecoPeca) ?? false;
     offlineReady = prefs.getBool(_kOfflineReady) ?? false;
     serverUid = prefs.getString(_kServerUid);
 
@@ -142,6 +147,15 @@ class AppSession {
     await prefs.setBool(_kBloquearEstoqueNegativo, valor);
   }
 
+  /// Atualiza só o parâmetro "alterar valor unitário das peças" (vindo da sincronização
+  /// do catálogo), sem reescrever o restante do perfil/sessão.
+  static Future<void> atualizarAlterarPrecoPeca(bool valor) async {
+    if (alterarPrecoPeca == valor) return;
+    alterarPrecoPeca = valor;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kAlterarPrecoPeca, valor);
+  }
+
   /// Persiste perfil em prefs primeiro (como FV), depois o token ativo no secure.
   /// Com Manter conectado, espelha o token ativo no cachedToken (offline após Sair).
   /// Sem token ativo: remove só o token de sessão — não apaga o cache offline.
@@ -150,6 +164,7 @@ class AppSession {
 
     await prefs.setBool(_kManter, manterConectado);
     await prefs.setBool(_kBloquearEstoqueNegativo, bloquearEstoqueNegativo);
+    await prefs.setBool(_kAlterarPrecoPeca, alterarPrecoPeca);
     await prefs.setBool(_kOfflineReady, offlineReady);
     await prefs.setString(_kUsuario, usuario);
     await prefs.setString(_kUsuarioLogin, usuarioLogin);
@@ -279,6 +294,7 @@ class AppSession {
       tecnico = 'USUÁRIO';
       manterConectado = false;
       bloquearEstoqueNegativo = false;
+      alterarPrecoPeca = false;
       offlineReady = false;
       userId = null;
       vendedorId = null;
@@ -326,6 +342,7 @@ class AppSession {
     await prefs.remove(_kEstoqueNome);
     await prefs.remove(_kManter);
     await prefs.remove(_kBloquearEstoqueNegativo);
+    await prefs.remove(_kAlterarPrecoPeca);
     await prefs.remove(_kOfflineReady);
     await prefs.remove(_kServerUid);
   }

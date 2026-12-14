@@ -38,9 +38,11 @@ versionCode $versionCode
 Homologacao interna (telefone de testes).
 
 ### Destaques
-- Busca automatica do servidor ERP na rede local (botao "Procurar servidor na rede", portas 8765/8000, validada pelo ping da API Unitec OS)
-- Endereco encontrado preenche o campo e so conecta apos confirmacao; botao "Reconectar" ao ultimo endereco
-- Endereco manual e acesso via tunel preservados; a busca so ocorre quando solicitada
+- Novo parametro do ERP (Parametros > Ordem de Servico): "Permitir alterar o valor unitario das pecas no App OS" (padrao desabilitado, por empresa)
+- Habilitado: preco unitario editavel ao adicionar a peca e na peca ja lancada (icone de lapis); preco manual preservado na sincronizacao e no faturamento; totais e descontos recalculados
+- Desabilitado: preco da peca bloqueado, como antes (a API ignora preco diferente do cadastro)
+- Requer o ERP DEV atualizado com a API desta versao
+- Mantidos da 1.0.23: busca automatica do servidor na rede local e "Reconectar"
 - Autenticacao, identificacao do servidor, sessao offline e dados locais inalterados
 "@ | Set-Content -Encoding utf8 -Path $notesPath
 

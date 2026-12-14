@@ -5,8 +5,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 /// Mantenha em sincronia com a linha `version:` do pubspec.yaml.
 /// `ci/build_release_apk.ps1` **exige** essa sincronia e falha se divergir.
 /// `kAppVersion` / `kAppBuild` alimentam a checagem de atualização (GitHub Release).
-const String kAppVersion = '1.0.23';
-const int kAppBuild = 29;
+const String kAppVersion = '1.0.24';
+const int kAppBuild = 30;
 
 /// Texto pronto para exibição (ex.: "v1.0.19 (25)").
 const String kAppVersionLabel = 'v$kAppVersion ($kAppBuild)';

@@ -539,6 +539,7 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       var pulledAt = '';
       String? newEtag;
       bool? bloqueioEstoqueNegativo;
+      bool? alterarPrecoPeca;
 
       for (var pagina = 0;; pagina++) {
         final qs = StringBuffer('/sync/pull?limit=$porPagina');
@@ -592,6 +593,9 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
           if (config is Map && config['bloquear_estoque_negativo'] is bool) {
             bloqueioEstoqueNegativo = config['bloquear_estoque_negativo'] as bool;
           }
+          if (config is Map && config['alterar_preco_peca'] is bool) {
+            alterarPrecoPeca = config['alterar_preco_peca'] as bool;
+          }
         }
 
         final paging = map['paging'];
@@ -628,6 +632,9 @@ class SyncService extends ChangeNotifier with WidgetsBindingObserver {
       // Configuração do ERP que muda sem relogin (bloqueio de estoque negativo).
       if (bloqueioEstoqueNegativo != null) {
         await AppSession.atualizarBloqueioEstoqueNegativo(bloqueioEstoqueNegativo);
+      }
+      if (alterarPrecoPeca != null) {
+        await AppSession.atualizarAlterarPrecoPeca(alterarPrecoPeca);
       }
       return true;
     } on ApiException catch (e) {

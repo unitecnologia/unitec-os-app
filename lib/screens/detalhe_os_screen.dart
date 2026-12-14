@@ -20,6 +20,7 @@ import 'package:unitec_os_app/theme/app_theme.dart';
 import 'package:unitec_os_app/utils/placa_veiculo.dart';
 import 'package:unitec_os_app/widgets/assinatura_pad_dialog.dart';
 import 'package:unitec_os_app/widgets/historico_os_sheet.dart';
+import 'package:unitec_os_app/session/app_session.dart';
 import 'package:unitec_os_app/widgets/incluir_peca_sheet.dart';
 import 'package:unitec_os_app/widgets/peca_lancada_card.dart';
 import 'package:unitec_os_app/widgets/selecionar_produto_sheet.dart';
@@ -943,6 +944,34 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
           qtd: lancamento.qtd,
           desconto: lancamento.desconto,
         ),
+      );
+    });
+  }
+
+  /// Altera o valor unitário (e o desconto) de uma peça já lançada. Só com o parâmetro da
+  /// empresa ligado; a quantidade não muda aqui (a conferência de estoque é da inclusão).
+  Future<void> _alterarValorPeca(int index) async {
+    if (!AppSession.alterarPrecoPeca) return;
+    if (index < 0 || index >= _pecas.length) return;
+    final item = _pecas[index];
+    final lancamento = await showDialog<_LancamentoServico>(
+      context: context,
+      builder: (ctx) => _LancamentoServicoDialog(
+        descricao: item.descricao,
+        precoInicial: item.preco,
+        qtdInicial: item.qtd,
+        descontoInicial: item.desconto,
+        titulo: 'Alterar peça',
+        confirmarLabel: 'Salvar',
+        qtdEditavel: false,
+        valorObrigatorio: true,
+      ),
+    );
+    if (lancamento == null || !mounted) return;
+    setState(() {
+      _pecas[index] = item.copyWith(
+        preco: lancamento.preco,
+        desconto: lancamento.desconto,
       );
     });
   }
@@ -1991,6 +2020,9 @@ class _DetalheOsScreenState extends State<DetalheOsScreen> with WidgetsBindingOb
                               unitario: _fmtMoney(e.value.preco),
                               total: _fmtMoney(e.value.total),
                               podeExcluir: !finalizada && !_salvando,
+                              onAlterar: AppSession.alterarPrecoPeca
+                                  ? () => _alterarValorPeca(e.key)
+                                  : null,
                               onExcluir: () {
                                 setState(() => _pecas.removeAt(e.key));
                               },
@@ -2574,8 +2606,14 @@ class _LancamentoServicoDialog extends StatefulWidget {
     this.descontoInicial = 0,
     this.titulo = 'Serviço',
     this.confirmarLabel = 'Adicionar',
+    this.qtdEditavel = true,
+    this.valorObrigatorio = false,
   });
 
+  final bool qtdEditavel;
+
+  /// Peça: valor unitário precisa ser maior que zero (como o ERP exige).
+  final bool valorObrigatorio;
   final String descricao;
   final double precoInicial;
   final double qtdInicial;
@@ -2660,6 +2698,7 @@ class _LancamentoServicoDialogState extends State<_LancamentoServicoDialog> {
     final qtd = _lerNumero(_qtd.text);
     final preco = _lerNumero(_valor.text);
     if (qtd == null || qtd <= 0 || preco == null || preco < 0) return;
+    if (widget.valorObrigatorio && preco <= 0) return;
     Navigator.of(context).pop(
       _LancamentoServico(qtd: qtd, preco: preco, desconto: _desconto),
     );
@@ -2681,6 +2720,7 @@ class _LancamentoServicoDialogState extends State<_LancamentoServicoDialog> {
             const SizedBox(height: 12),
             TextField(
               controller: _qtd,
+              enabled: widget.qtdEditavel,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               decoration: const InputDecoration(labelText: 'Quantidade'),
               onChanged: (_) => _syncFromPct(),

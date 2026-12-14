@@ -10,8 +10,12 @@ class PecaLancadaCard extends StatelessWidget {
     required this.total,
     required this.podeExcluir,
     required this.onExcluir,
+    this.onAlterar,
     super.key,
   });
+
+  /// Só informado quando a empresa permite alterar o valor unitário das peças.
+  final VoidCallback? onAlterar;
 
   final PecaOs peca;
   final String qtd;
@@ -60,6 +64,14 @@ class PecaLancadaCard extends StatelessWidget {
                   ),
                 ),
               ),
+              if (podeExcluir && onAlterar != null)
+                IconButton(
+                  tooltip: 'Alterar valor unitário',
+                  onPressed: onAlterar,
+                  icon: const Icon(Icons.edit_outlined),
+                  color: AppTheme.primaryBlue,
+                  visualDensity: VisualDensity.compact,
+                ),
               if (podeExcluir)
                 IconButton(
                   tooltip: 'Excluir peça',
